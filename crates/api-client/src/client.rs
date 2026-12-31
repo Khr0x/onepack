@@ -1,4 +1,4 @@
-//! Blocking client for `/api/v1` and the NuGet routes used by `onepack` (ADR-015).
+//! Blocking client for `/api/v1` and package routes used by `onepack` (ADR-015).
 //!
 //! Retries happen only on idempotent requests (`GET`, `PUT`, `DELETE`) and on
 //! transient failures: connection, `429`, `502`, `503`, and `504`. Errors never include the
@@ -106,6 +106,7 @@ enum Auth {
     Bearer,
     NuGetApiKey,
     Basic,
+    PyPi,
 }
 
 pub struct Client {
@@ -186,6 +187,12 @@ impl Client {
             req = match auth {
                 Auth::Bearer => req.header("Authorization", format!("Bearer {token}")),
                 Auth::NuGetApiKey => req.header("X-NuGet-ApiKey", token),
+                Auth::PyPi => req
+                    .header("Accept", "application/vnd.pypi.simple.v1+json")
+                    .header(
+                        "Authorization",
+                        format!("Basic {}", STANDARD.encode(format!("__token__:{token}"))),
+                    ),
                 Auth::Basic => req.header(
                     "Authorization",
                     format!("Basic {}", STANDARD.encode(format!("onepack:{token}"))),
@@ -197,10 +204,17 @@ impl Client {
                         .body(bytes)
                         .map_err(|e| ClientError::Config(e.to_string()))?,
                 ),
-                None => self.agent.run(
-                    req.body(SendBody::none())
-                        .map_err(|e| ClientError::Config(e.to_string()))?,
-                ),
+                None => {
+                    let req = req
+                        .body(SendBody::none())
+                        .map_err(|e| ClientError::Config(e.to_string()))?;
+                    let req = if matches!(auth, Auth::PyPi) {
+                        self.agent.configure_request(req).max_redirects(0).build()
+                    } else {
+                        req
+                    };
+                    self.agent.run(req)
+                }
             };
             let retry_wait = match result {
                 Ok(mut res) => {
@@ -332,6 +346,100 @@ impl Client {
             }),
             other => other,
         }
+    }
+
+    /// Check the authenticated Simple API root. Never follow links from the
+    /// index or include project names, proxy errors or response bodies in diagnostics.
+    pub fn pypi_index(&self, feed: &str) -> Result<(), ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Index {
+            meta: Meta,
+            #[serde(rename = "projects")]
+            _projects: Vec<serde::de::IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Meta {
+            #[serde(rename = "api-version")]
+            version: String,
+        }
+        let url = format!("{}/pypi/{}/simple/", self.base, encode_query(feed));
+        let reply = self.send(Method::GET, &url, Auth::PyPi, None, true)?;
+        if reply.status == 200 {
+            if let Ok(index) = serde_json::from_slice::<Index>(&reply.body)
+                && index.meta.version.strip_prefix("1.").is_some_and(|minor| {
+                    !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())
+                })
+            {
+                return Ok(());
+            }
+            return Err(ClientError::InvalidResponse(
+                "expected a PyPI Simple API v1 JSON index".into(),
+            ));
+        }
+        let (code, message, action) = match reply.status {
+            401 => (
+                "AUTH_REQUIRED",
+                "PyPI rejected the credential",
+                "renew the token and check Basic authentication at the proxy",
+            ),
+            403 => (
+                "AUTH_SCOPE_MISSING",
+                "PyPI access was denied",
+                "request read access to the Python feed",
+            ),
+            _ => (
+                "PYPI_INDEX_UNAVAILABLE",
+                "the private Python index is unavailable",
+                "check the PyPI path, proxy and feed permissions",
+            ),
+        };
+        Err(ClientError::Api {
+            status: reply.status,
+            detail: ErrorDetail {
+                code: code.into(),
+                message: message.into(),
+                action: Some(action.into()),
+                request_id: None,
+            },
+        })
+    }
+
+    /// Probe only the configured origin, never a URL read from a project file.
+    /// npm's error body can contain arbitrary proxy text. Do not echo it.
+    pub fn npm_whoami(&self, feed: &str) -> Result<String, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Identity {
+            username: String,
+        }
+        let url = format!("{}/npm/{}/-/whoami", self.base, encode_query(feed));
+        let reply = self.send(Method::GET, &url, Auth::Bearer, None, true)?;
+        if reply.status != 200 {
+            let (code, message) = match reply.status {
+                401 => ("AUTH_REQUIRED", "npm rejected the credential"),
+                403 => (
+                    "AUTH_SCOPE_MISSING",
+                    "access to the npm registry was denied",
+                ),
+                _ => (
+                    "NPM_REGISTRY_UNAVAILABLE",
+                    "the npm identity endpoint did not respond successfully",
+                ),
+            };
+            return Err(ClientError::Api {
+                status: reply.status,
+                detail: ErrorDetail {
+                    code: code.into(),
+                    message: message.into(),
+                    action: Some(
+                        "check the npm route, reverse proxy and registry credential".into(),
+                    ),
+                    request_id: reply.request_id,
+                },
+            });
+        }
+        serde_json::from_slice::<Identity>(&reply.body)
+            .map(|id| id.username)
+            .map_err(|_| ClientError::InvalidResponse("invalid npm identity response".into()))
     }
 
     /// Publishes a `.nupkg` through `PackagePublish` (the same route as `dotnet nuget push`).

@@ -656,3 +656,29 @@ async fn search_never_returns_packages_from_other_feeds() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn reserved_protocols_require_their_own_credentials_and_hide_feeds() {
+    let env = env().await;
+    for (protocol, valid, wrong) in [
+        ("npm", Auth::Bearer(&env.admin), Auth::Basic(&env.admin)),
+        ("pypi", Auth::Basic(&env.admin), Auth::Bearer(&env.admin)),
+    ] {
+        let uri = format!("/{protocol}/internal/anything");
+        for auth in [Auth::None, wrong, Auth::ApiKey(&env.admin)] {
+            assert_eq!(env.get(&uri, auth).await.0, StatusCode::UNAUTHORIZED);
+        }
+        let hidden = env.get(&uri, valid).await;
+        assert_eq!(hidden.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            hidden,
+            env.get(&format!("/{protocol}/missing/anything"), valid)
+                .await
+        );
+        assert!(
+            String::from_utf8(hidden.1)
+                .unwrap()
+                .contains("FEED_NOT_FOUND")
+        );
+    }
+}

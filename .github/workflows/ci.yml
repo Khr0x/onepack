@@ -44,6 +44,54 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  pypi-conformance:
+    name: Python 3.14.6 with pip ${{ matrix.pip }} and Twine ${{ matrix.twine }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pip: "24.3.1", twine: "6.2.0" }
+          - { pip: "25.3", twine: "6.2.0" }
+          - { pip: "26.3.1", twine: "7.0.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14.6"
+      - uses: Swatinem/rust-cache@v2
+      - name: Pin Python clients and fixture build tools
+        run: |
+          python -m venv "$RUNNER_TEMP/pypi"
+          "$RUNNER_TEMP/pypi/bin/python" -m pip install "pip==${{ matrix.pip }}" "twine==${{ matrix.twine }}" build==1.6.1 setuptools==84.2.1 wheel==0.48.0
+          echo "$RUNNER_TEMP/pypi/bin" >> "$GITHUB_PATH"
+      - run: ./scripts/e2e-pypi.sh
+
+  npm-conformance:
+    name: Node ${{ matrix.node }} with npm ${{ matrix.npm }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "22.14.0", npm: "10.9.2" }
+          - { node: "24.16.0", npm: "11.15.0" }
+          - { node: "26.15.1", npm: "11.21.3" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Pin npm client
+        run: |
+          if [ "$(npm --version)" != "${{ matrix.npm }}" ]; then
+            npm install -g --ignore-scripts --no-audit --no-fund npm@${{ matrix.npm }}
+          fi
+          test "$(npm --version)" = "${{ matrix.npm }}"
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/e2e-npm.sh
+
   dotnet-conformance:
     name: .NET ${{ matrix.sdk }} on ${{ matrix.os }}${{ matrix.tls && ' (TLS proxy)' || '' }}
     runs-on: ${{ matrix.os }}

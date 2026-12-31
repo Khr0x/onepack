@@ -15,6 +15,11 @@ pub const API_VERSION: u32 = 1;
 
 /// Capabilities a server announces in `GET /api/v1/capabilities`.
 pub mod capability {
+    /// Typed feed administration is separate from protocol availability.
+    pub const FORMATS: &str = "formats";
+    pub const FORMATS_PYPI: &str = "formats.pypi";
+    pub const FORMATS_NPM: &str = "formats.npm";
+    pub const FORMATS_NUGET: &str = "formats.nuget";
     pub const FEEDS: &str = "feeds";
     pub const FEED_QUOTAS: &str = "feeds.quotas";
     pub const PRINCIPALS: &str = "principals";
@@ -27,6 +32,10 @@ pub mod capability {
 
     /// All the ones implemented by this version.
     pub const ALL: &[&str] = &[
+        FORMATS,
+        FORMATS_NUGET,
+        FORMATS_NPM,
+        FORMATS_PYPI,
         FEEDS,
         FEED_QUOTAS,
         PRINCIPALS,
@@ -51,6 +60,15 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// Servers predating typed feeds only serve NuGet.
+    pub fn serves(&self, format: &str) -> bool {
+        if self.supports(capability::FORMATS) {
+            self.supports(&format!("formats.{format}"))
+        } else {
+            format == "nuget"
+        }
+    }
+
     pub fn supports(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| c == capability)
     }
@@ -85,6 +103,8 @@ pub struct GrantSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Feed {
     pub name: String,
+    #[serde(default = "default_format")]
+    pub format: String,
     pub created_at: String,
     pub versions: u64,
     pub storage_bytes: u64,
@@ -97,6 +117,17 @@ pub struct Feed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateFeed {
     pub name: String,
+    #[serde(default = "default_format", skip_serializing_if = "is_nuget")]
+    pub format: String,
+}
+
+fn default_format() -> String {
+    "nuget".into()
+}
+
+// Keep the original request body when talking to older servers.
+fn is_nuget(format: &str) -> bool {
+    format == "nuget"
 }
 
 /// Replaces the feed quotas; `None` means no limit.
@@ -261,6 +292,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(feed.max_versions, None);
+        assert_eq!(feed.format, "nuget");
+        let legacy = serde_json::json!({"name":"a"});
+        let create: CreateFeed = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(create.format, "nuget");
+        assert_eq!(serde_json::to_value(create).unwrap(), legacy);
         let error: ErrorBody =
             serde_json::from_str(r#"{"error":{"code":"X","message":"m"}}"#).unwrap();
         assert_eq!(error.error.action, None);
@@ -273,6 +309,8 @@ mod tests {
             api_version: API_VERSION,
             capabilities: vec![capability::FEEDS.into()],
         };
+        assert!(caps.serves("nuget"));
+        assert!(!caps.serves("npm"));
         assert!(caps.supports(capability::FEEDS));
         assert!(!caps.supports(capability::AUDIT));
     }

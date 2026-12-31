@@ -12,7 +12,9 @@ use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use hyper::ext::ReasonPhrase;
-use onepack_core::{Access, AuthContext, Denial, Feed, NewVersion, PublishError, QuotaKind};
+use onepack_core::{
+    Access, AuthContext, Denial, Feed, FeedFormat, NewVersion, PublishError, QuotaKind,
+};
 use onepack_nuget::v3::{self, FeedUrls, SearchQuery};
 use onepack_nuget::{NuGetVersion, PackageError, PackageId, read_nuspec_from, read_package_from};
 use onepack_storage::{StagingError, StoreError, VersionChange};
@@ -56,7 +58,7 @@ const BLOCKED_REASON_PHRASE: &[u8] = b"PACKAGE_BLOCKED - version blocked by the 
 
 impl ApiError {
     /// HTTP status, stable code, and message.
-    fn parts(&self) -> (StatusCode, &'static str, String) {
+    pub(crate) fn parts(&self) -> (StatusCode, &'static str, String) {
         match self {
             Self::Unauthenticated => (
                 StatusCode::UNAUTHORIZED,
@@ -179,6 +181,13 @@ impl ApiError {
         let mut res = match surface {
             Surface::NuGet if status == StatusCode::NOT_FOUND => (status, message).into_response(),
             Surface::NuGet => (status, format!("{code}: {message}")).into_response(),
+            Surface::Npm | Surface::PyPi => (
+                status,
+                Json(
+                    json!({ "error": format!("{code}: {message}"), "reason": message,"code":code }),
+                ),
+            )
+                .into_response(),
             Surface::Admin => (
                 status,
                 Json(json!({ "error": {
@@ -192,8 +201,8 @@ impl ApiError {
         };
         if unauthenticated {
             let challenge = match surface {
-                Surface::Admin => "Bearer realm=\"onepack\"",
-                Surface::NuGet => "Basic realm=\"onepack\"",
+                Surface::Admin | Surface::Npm => "Bearer realm=\"onepack\"",
+                Surface::NuGet | Surface::PyPi => "Basic realm=\"onepack\"",
             };
             res.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -242,6 +251,8 @@ pub fn suggested_action(code: &str) -> Option<&'static str> {
         "PACKAGE_LIMIT_EXCEEDED" | "PACKAGE_TOO_LARGE" => {
             "shrink the package or ask an administrator to raise the server limits"
         }
+        "FEED_FORMAT_IMMUTABLE" => "create a separate feed for a different format",
+        "INVALID_FEED_FORMAT" => "select nuget, npm or pypi",
         "INVALID_REQUEST" | "INVALID_NAME" | "INVALID_CURSOR" => "check the request parameters",
         "LAST_ADMIN" => "create another administrator first",
         "INTERNAL" | "STORAGE_FULL" => {
@@ -297,33 +308,14 @@ impl From<MultipartError> for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-/// The only way to obtain a `Feed` in handlers: it resolves and authorizes at the same time. A
-/// nonexistent feed and one without read permission respond the same (404) so as not to reveal which one exists.
+/// Only NuGet feeds can use NuGet identity, version and package operations.
 pub(crate) async fn authorized_feed(
     state: &AppState,
     auth: &AuthContext,
     name: &str,
     access: Access,
 ) -> ApiResult<Feed> {
-    let feed = state.store.feed(name).await?.ok_or(ApiError::NotFound)?;
-    if let Err(denial) = auth.check_feed(feed.id, access) {
-        if access != Access::Read {
-            let action = format!("feed.{}", access.scope());
-            let visible = denial != Denial::NotFound;
-            state
-                .store
-                .record_denied(
-                    &action,
-                    &auth.actor(),
-                    visible.then_some(&feed),
-                    None,
-                    denial.code(),
-                )
-                .await;
-        }
-        return Err(ApiError::Forbidden(denial));
-    }
-    Ok(feed)
+    crate::auth::resolve_feed(state, auth, name, access, Some(FeedFormat::NuGet)).await
 }
 
 /// Converts URL segments into identity keys. Any invalid value is a 404:
@@ -623,7 +615,7 @@ pub async fn flat_file(
         return Err(ApiError::Blocked);
     }
 
-    if file == format!("{id}.{version}.nupkg") {
+    if file == v3::package_filename(&id, &version) {
         let blob = state
             .store
             .blobs()
@@ -739,11 +731,15 @@ async fn publish_inner(
         }
     };
 
+    let package_key = manifest.id.identity();
+    let version_key = manifest.version.identity();
     let new = NewVersion {
+        filename: v3::package_filename(&package_key, &version_key),
+        file_kind: "package".into(),
         package_id: manifest.id.as_str().to_owned(),
-        package_key: manifest.id.identity(),
+        package_key,
         version: manifest.version.normalized(),
-        version_key: manifest.version.identity(),
+        version_key,
         full_version: manifest.version.full(),
         is_prerelease: manifest.version.is_prerelease(),
         is_semver2: manifest.version.is_semver2(),

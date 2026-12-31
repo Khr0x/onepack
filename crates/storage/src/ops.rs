@@ -205,8 +205,18 @@ impl Store {
 
     /// Ends maintenance. `false` if there was none.
     pub async fn end_maintenance(&self, actor: &str) -> Result<bool, StoreError> {
+        self.end_maintenance_if(actor, None).await
+    }
+
+    async fn end_maintenance_if(
+        &self,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let mut tx = self.writer.begin().await?;
-        let ended = sqlx::query("DELETE FROM maintenance")
+        let ended = sqlx::query("DELETE FROM maintenance WHERE ? IS NULL OR reason = ?")
+            .bind(reason)
+            .bind(reason)
             .execute(&mut *tx)
             .await?
             .rows_affected()
@@ -376,8 +386,9 @@ async fn copy_backup(
         .fetch_one(&copy)
         .await?;
     let referenced: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT DISTINCT v.blob_sha256, b.size FROM package_version v
-         JOIN blob b ON b.sha256 = v.blob_sha256 ORDER BY v.blob_sha256",
+        "SELECT sha256, size FROM blob WHERE sha256 IN (
+             SELECT blob_sha256 FROM package_version UNION ALL SELECT sha256 FROM version_file
+         ) ORDER BY sha256",
     )
     .fetch_all(&copy)
     .await?;
@@ -523,6 +534,14 @@ pub async fn restore(backup: &Path, data_dir: &Path) -> Result<RestoreReport, Op
                 report.missing.len() + report.corrupt.len()
             )));
         }
+        // VACUUM captures the backup's own write barrier. Release only that
+        // barrier on the verified destination, never an operator's manual hold.
+        let restored = Store::open(data_dir).await?;
+        let ended = restored
+            .end_maintenance_if("onepackd restore", Some("backup"))
+            .await;
+        restored.close().await;
+        ended?;
         Ok(RestoreReport {
             schema_version: manifest.schema_version,
             migrations_applied: migrated.applied,
@@ -555,16 +574,24 @@ pub async fn restore(backup: &Path, data_dir: &Path) -> Result<RestoreReport, Op
 pub async fn check(data_dir: &Path, verify_hashes: bool) -> Result<CheckReport, OpsError> {
     let store = Store::open(data_dir).await?;
     let rows = sqlx::query(
-        "SELECT v.blob_sha256, b.size, f.name AS feed, v.package_id, v.version
-         FROM package_version v
-         JOIN blob b ON b.sha256 = v.blob_sha256
+        "WITH artifacts(version_id, sha256) AS (
+             SELECT id, blob_sha256 FROM package_version
+             UNION SELECT version_id, sha256 FROM version_file
+         )
+         SELECT a.sha256 AS blob_sha256, b.size, f.name AS feed, v.package_id, v.version,
+                (SELECT count(*) FROM package_version) AS version_count
+         FROM artifacts a
+         JOIN package_version v ON v.id = a.version_id
+         JOIN blob b ON b.sha256 = a.sha256
          JOIN feed f ON f.id = v.feed_id
-         ORDER BY v.blob_sha256",
+         ORDER BY a.sha256, v.id",
     )
     .fetch_all(&store.reader)
     .await?;
     let mut report = CheckReport {
-        versions: rows.len() as u64,
+        versions: rows
+            .first()
+            .map_or(0, |r| r.get::<i64, _>("version_count") as u64),
         hashes_verified: verify_hashes,
         ..CheckReport::default()
     };

@@ -406,10 +406,9 @@ impl Store {
                     publish_patterns: Vec::new(),
                 });
             }
-            if let Some(p) = r
-                .get::<Option<&str>, _>("pattern")
-                .and_then(|p| PublishPattern::parse(p).ok())
-            {
+            if let Some(raw) = r.get::<Option<&str>, _>("pattern") {
+                // Never silently widen a scoped grant into an unrestricted grant.
+                let p = PublishPattern::parse(raw).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
                 grants
                     .last_mut()
                     .expect("insertado arriba")

@@ -1,7 +1,7 @@
 # Backup and restore
 
-> Phase 7 ([ADR-017](../../roadmap/adr-mvp.md#adr-017)).
-> Last updated: 2026-10-04
+> Phase 7 ([ADR-017](../adr/README.md#adr-017)).
+> Last updated: 2026-12-31
 
 ## What it includes
 
@@ -46,19 +46,49 @@ In an **empty or nonexistent** data directory, with the service stopped:
 sudo systemctl stop onepackd
 sudo -u onepack onepackd restore --from /path/to/backup --data-dir /var/lib/onepack
 sudo -u onepack onepackd check --data-dir /var/lib/onepack
-sudo systemctl start onepackd
 ```
 
 `restore`:
 
 1. verifies the manifest, the database, and each blob against their hashes, **before** copying anything;
 2. copies and verifies again;
-3. if the backup is from an older version, applies migrations (with their prior backup, [ADR-020](../../roadmap/adr-mvp.md#adr-020));
-4. checks the integrity of the result.
+3. if the backup is from an older version, applies migrations (with their prior backup, [ADR-020](../adr/README.md#adr-020));
+4. checks the integrity of the result and releases the temporary backup maintenance
+   lock on the restored copy. The registry records this in the audit log. Manual
+   maintenance remains under operator control.
 
 If something fails, it leaves the directory empty. It rejects a backup from a schema newer than the binary: upgrade onepackd first.
 
-If the restored server has a different public URL, change `ONEPACK_PUBLIC_URL`: protocol URLs are always generated from it ([ADR-018](../../roadmap/adr-mvp.md#adr-018)).
+If the restored server has a different public URL, change `ONEPACK_PUBLIC_URL`: protocol URLs are always generated from it ([ADR-018](../adr/README.md#adr-018)).
+
+### Before reopening the registry
+
+Keep the target isolated from clients and the public proxy. A restored
+database reflects the backup time. A token revoked later may work again,
+and a version blocked later may be downloadable. Use an incident log
+kept outside the registry to reconcile token IDs, grants and package
+blocks since the snapshot. Keep credentials out of that log.
+
+1. With the server stopped, repeat applicable revocations and NuGet blocks
+   on the restored database. Use the original token ID and incident reason.
+
+   ```bash
+   sudo -u onepack onepackd token revoke "$TOKEN_ID" --data-dir /var/lib/onepack
+   sudo -u onepack onepackd package block --data-dir /var/lib/onepack \
+     --feed "$FEED" --id "$NUGET_ID" --version "$VERSION" --reason "$REASON"
+   ```
+
+2. Start the service behind the isolation boundary (`sudo systemctl start onepackd`).
+   Use a trusted administrator context pointing to the target. Reconcile grants
+   and apply npm and PyPI blocks through `onepack package block --feed FEED ID VERSION --reason REASON --yes`.
+   The offline `onepackd package block` command supports NuGet only.
+3. Confirm revoked access returns 401 and blocked file downloads return 410.
+   Check both the wheel and the source archive for a blocked Python version.
+   Verify audit events, `onepackd check`, and authorized downloads from clean
+   caches against known hashes. Keep the target isolated on any discrepancy.
+4. Restore traffic only after these checks pass. Reconcile releases made
+   after the backup with their original build artifacts. See the
+   [mixed recovery drill](recovery-test.md#mixed-registry-drill).
 
 ## Checking integrity
 

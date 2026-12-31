@@ -17,11 +17,14 @@ forbid() { # forbidden-crate forbidden1 forbidden2 ...
   done
 }
 
-forbid onepack-core       onepack-nuget onepack-storage onepack-server onepack-cli sqlx axum
-forbid onepack-nuget      onepack-server onepack-cli onepack-storage
-forbid onepack-storage    onepack-nuget onepack-server onepack-cli axum
-forbid onepack-api-client onepack-server onepack-storage
-forbid onepack-cli        onepack-server onepack-storage
+forbid onepack-archive    onepack-core onepack-npm onepack-nuget onepack-pypi onepack-server onepack-cli onepack-storage axum sqlx
+forbid onepack-pypi       onepack-npm onepack-nuget onepack-server onepack-cli onepack-storage axum sqlx
+forbid onepack-core       onepack-npm onepack-nuget onepack-storage onepack-pypi onepack-server onepack-cli sqlx axum
+forbid onepack-npm        onepack-nuget onepack-pypi onepack-server onepack-cli onepack-storage axum sqlx
+forbid onepack-nuget      onepack-npm onepack-pypi onepack-server onepack-cli onepack-storage
+forbid onepack-storage    onepack-npm onepack-nuget onepack-pypi onepack-server onepack-cli axum
+forbid onepack-api-client onepack-pypi onepack-server onepack-storage
+forbid onepack-cli        onepack-pypi onepack-server onepack-storage
 
 if [ "$fail" -eq 0 ]; then echo "Crate boundaries: OK"; fi
 exit "$fail"

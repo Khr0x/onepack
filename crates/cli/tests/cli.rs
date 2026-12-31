@@ -23,6 +23,10 @@ struct Server {
 
 /// `onepackd` with an `internal` feed, an administrator, and a reader for that feed.
 fn server() -> Server {
+    server_with_ttl(3600)
+}
+
+fn server_with_ttl(ttl: i64) -> Server {
     let dir = TempDir::new().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (store, admin, reader) = rt.block_on(async {
@@ -51,7 +55,7 @@ fn server() -> Server {
             }
             tokens.push(
                 store
-                    .create_token(&p, None, 3600, "test")
+                    .create_token(&p, None, ttl, "test")
                     .await
                     .unwrap()
                     .token,
@@ -127,6 +131,14 @@ impl Cli {
             .env_remove("ONEPACK_NO_INPUT")
             .env_remove("ONEPACK_TIMEOUT")
             .env_remove("ONEPACK_CA_CERT")
+            .env_remove("PIP_CONFIG_FILE")
+            .env_remove("PIP_INDEX_URL")
+            .env_remove("PIP_EXTRA_INDEX_URL")
+            .env_remove("PIP_FIND_LINKS")
+            .env_remove("PIP_NO_INDEX")
+            .env_remove("PIP_TRUSTED_HOST")
+            .env_remove("TWINE_REPOSITORY")
+            .env_remove("TWINE_REPOSITORY_URL")
             .stdin(Stdio::null());
         cmd
     }
@@ -839,11 +851,6 @@ fn doctor_reports_missing_publish_scope_without_leaking_the_token() {
 fn old_server(capabilities: Option<Value>) -> String {
     use axum::Json;
     use axum::routing::get;
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let listener = rt
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let mut router = axum::Router::new().route(
         "/api/v1/feeds",
         get(|| async { Json(json!({ "items": [], "next_cursor": null })) }),
@@ -854,6 +861,15 @@ fn old_server(capabilities: Option<Value>) -> String {
             get(move || async move { Json(caps) }),
         );
     }
+    serve_fixture(router)
+}
+
+fn serve_fixture(router: axum::Router) -> String {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         rt.block_on(async { axum::serve(listener, router).await.unwrap() });
     });
@@ -920,7 +936,25 @@ fn json_output_matches_schema_snapshot() {
         a,
     );
 
+    cli.ok(&["feed", "create", "js", "--format", "npm"], a);
+    cli.ok(&["feed", "create", "py", "--format", "pypi"], a);
     let commands: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "python init",
+            vec!["python", "init", "--feed", "py", "--dry-run"],
+        ),
+        (
+            "npm init",
+            vec![
+                "npm",
+                "init",
+                "--feed",
+                "js",
+                "--scope",
+                "@acme",
+                "--dry-run",
+            ],
+        ),
         ("context list", vec!["context", "list"]),
         ("whoami", vec!["whoami"]),
         ("feed create", vec!["feed", "create", "snap"]),
@@ -1028,4 +1062,468 @@ fn json_output_matches_schema_snapshot() {
         "the --json output changed shape: this is a contract change (ADR-015). \
          If intentional, regenerate with ONEPACK_UPDATE_SNAPSHOTS=1 and document the change."
     );
+}
+
+#[test]
+fn feed_formats_are_visible_and_doctor_does_not_probe_nuget_for_other_feeds() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    for format in ["nuget", "npm", "pypi"] {
+        let result = cli.ok(
+            &["feed", "create", format, "--format", format, "--json"],
+            &s.admin,
+        );
+        assert_eq!(result.json()["format"], format);
+        let show = cli.ok(&["feed", "show", format], &s.admin);
+        assert!(
+            show.stdout
+                .lines()
+                .any(|line| line.starts_with("format:") && line.ends_with(format))
+        );
+        if format == "nuget" {
+            continue;
+        }
+        let report = cli.run(&["doctor", "--feed", format, "--json"], &s.admin);
+        assert_eq!(report.code, 0);
+        let checks = report.json()["checks"].as_array().unwrap().clone();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "format" && c["status"] == "ok")
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "service-index" && c["status"] == "skip")
+        );
+        let push = cli.run(
+            &[
+                "package",
+                "push",
+                "--feed",
+                format,
+                "unused.nupkg",
+                "--json",
+            ],
+            &s.admin,
+        );
+        assert_eq!(push.error_json()["error"]["code"], "FEED_FORMAT_MISMATCH");
+        let exec = cli.run(
+            &["exec", "--feed", format, "--", "should-never-run"],
+            &s.admin,
+        );
+        assert_eq!(exec.code, 2);
+        assert!(exec.stderr.contains("FEED_FORMAT_MISMATCH"));
+    }
+    let list = cli.ok(&["feed", "list"], &s.admin);
+    assert!(list.stdout.contains("FORMAT"));
+    assert!(list.stdout.contains("pypi"));
+    assert_eq!(
+        cli.run(
+            &["feed", "create", "invalid", "--format", "maven"],
+            &s.admin
+        )
+        .code,
+        2
+    );
+}
+
+#[test]
+fn legacy_servers_never_receive_a_non_nuget_create() {
+    let cli = Cli::new();
+    let url = old_server(Some(json!({
+        "server_version":"v1", "api_version":1, "capabilities":["feeds"]
+    })));
+    for format in ["npm", "pypi"] {
+        let result = cli.run(
+            &[
+                "--url", &url, "feed", "create", "sample", "--format", format,
+            ],
+            "opk_x_y",
+        );
+        assert_eq!(result.code, 8, "{}", result.stderr);
+        assert!(result.stderr.contains("CAPABILITY_MISSING") && result.stderr.contains("formats"));
+    }
+}
+
+#[test]
+fn npm_init_is_explicit_additive_and_idempotent() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "js", "--format", "npm"], &s.admin);
+    let path = cli.cwd.path().join(".npmrc");
+    let old = "# project\r\nregistry=https://registry.npmjs.org/\r\n@other:registry=https://elsewhere.test/\r\n//elsewhere.test/:_authToken=${OTHER_TOKEN}\r\nfund=false";
+    std::fs::write(&path, old).unwrap();
+    let args = [
+        "npm", "init", "--feed", "js", "--scope", "@acme", "--scope", "@acme", "--json",
+    ];
+    let run = |extra: &[&str]| cli.run(&[&args[..], extra].concat(), &s.admin);
+    let preview = run(&["--dry-run"]);
+    assert_eq!(preview.code, 0, "{}", preview.stderr);
+    assert_eq!(preview.json()["written"], false);
+    assert_eq!(preview.json()["additions"].as_array().unwrap().len(), 2);
+    assert!(!preview.stdout.contains("OTHER_TOKEN"));
+    assert_eq!(
+        run(&["--no-input"]).error_json()["error"]["code"],
+        "CONFIRMATION_REQUIRED"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    let init = run(&["--yes"]);
+    assert_eq!(init.json()["written"], true);
+    assert_eq!(init.json()["created"], false);
+    let registry = format!("{}/npm/js/", s.url);
+    let expected = format!(
+        "{old}\r\n@acme:registry={registry}\r\n{}:_authToken=${{ONEPACK_TOKEN}}\r\n",
+        &registry[5..]
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    let again = run(&[]);
+    assert_eq!(again.json()["changed"], false);
+    assert_eq!(again.json()["written"], false);
+    let conflict = run(&["--default-registry", "--yes"]);
+    assert_eq!(conflict.error_json()["error"]["code"], "INVALID_NPM_CONFIG");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    let report = cli.ok(
+        &["doctor", "--feed", "js", "--scope", "@acme", "--json"],
+        &s.admin,
+    );
+    assert!(report.stdout.contains("npm-whoami") && report.stdout.contains("npm-config"));
+    let missing = cli.run(
+        &["doctor", "--feed", "js", "--scope", "@missing", "--json"],
+        &s.admin,
+    );
+    assert_eq!(missing.code, 10);
+    assert!(missing.stdout.contains("NPM_CONFIG_MISSING"));
+    assert!(!cli.files_contain(&s.admin));
+    for result in [preview, init, again, conflict, report, missing] {
+        assert!(!result.stdout.contains(&s.admin) && !result.stderr.contains(&s.admin));
+    }
+}
+
+#[test]
+fn npm_init_and_doctor_keep_conflicts_and_secrets_private() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "js", "--format", "npm"], &s.admin);
+    let path = cli.cwd.path().join(".npmrc");
+    for text in [
+        format!("//other.example/:_authToken={}\n", s.reader),
+        format!("registry=https://user:{}@example.test/\n", s.reader),
+        "//other.example/:_authToken=${ONEPACK_TOKEN}\n".into(),
+        "@acme:registry=https://elsewhere.test/\n".into(),
+        "@acme:registry=x\n@acme:registry=y\n".into(),
+    ] {
+        std::fs::write(&path, &text).unwrap();
+        for (args, code) in [
+            (
+                vec![
+                    "npm", "init", "--feed", "js", "--scope", "@acme", "--yes", "--json",
+                ],
+                2,
+            ),
+            (
+                vec!["doctor", "--feed", "js", "--scope", "@acme", "--json"],
+                10,
+            ),
+        ] {
+            let result = cli.run(&args, &s.admin);
+            assert_eq!(result.code, code);
+            for forbidden in [
+                &s.reader[..],
+                &s.admin[..],
+                "other.example",
+                "elsewhere.test",
+            ] {
+                assert!(!result.stdout.contains(forbidden) && !result.stderr.contains(forbidden));
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[test]
+fn npm_init_requires_a_server_with_the_right_protocol_and_a_live_token() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "js", "--format", "npm"], &s.admin);
+    let args = [
+        "npm",
+        "init",
+        "--feed",
+        "js",
+        "--default-registry",
+        "--yes",
+        "--json",
+    ];
+    let old = old_server(Some(
+        json!({"server_version":"v1","api_version":1,"capabilities":["feeds","formats","formats.nuget"]}),
+    ));
+    let expired = server_with_ttl(-1);
+    for (base, token, expected, code) in [
+        (&old, &s.admin, 8, "CAPABILITY_MISSING"),
+        (&s.url, &s.reader, 5, "FEED_NOT_FOUND"),
+        (&expired.url, &expired.admin, 3, "AUTH_REQUIRED"),
+    ] {
+        let result = cli.run(&[&args[..], &["--url", base]].concat(), token);
+        assert_eq!(result.code, expected);
+        assert_eq!(result.error_json()["error"]["code"], code);
+        assert!(!result.stderr.contains(token) && !result.stdout.contains(token));
+    }
+    let wrong = cli.run(
+        &[
+            "npm",
+            "init",
+            "--feed",
+            "internal",
+            "--default-registry",
+            "--yes",
+            "--json",
+        ],
+        &s.admin,
+    );
+    assert_eq!(wrong.error_json()["error"]["code"], "FEED_FORMAT_MISMATCH");
+    assert_eq!(
+        cli.run(&["npm", "init", "--feed", "js", "--yes"], &s.admin)
+            .code,
+        2
+    );
+    assert!(!cli.cwd.path().join(".npmrc").exists());
+    let result = cli
+        .command(
+            &[
+                &args[..],
+                &["--token-env", "WEB_TOKEN", "--config", "custom.npmrc"],
+            ]
+            .concat(),
+        )
+        .env("WEB_TOKEN", &s.admin)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let text = std::fs::read_to_string(cli.cwd.path().join("custom.npmrc")).unwrap();
+    assert!(text.starts_with("registry=") && text.contains("${WEB_TOKEN}"));
+    assert!(!cli.files_contain(&s.admin));
+}
+
+#[test]
+fn python_pair_is_explicit_idempotent_and_secret_free() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "py", "--format", "pypi"], &s.admin);
+    let dir = cli.cwd.path().join(".onepack-python");
+    let args = ["python", "init", "--feed", "py", "--json", "--no-input"];
+    let preview = cli
+        .ok(&[&args[..], &["--dry-run"]].concat(), &s.admin)
+        .json();
+    assert_eq!(preview["index_url"], format!("{}/pypi/py/simple/", s.url));
+    assert_eq!(preview["repository_url"], format!("{}/pypi/py/", s.url));
+    assert_eq!(preview["additions"], json!(["pip.conf", ".pypirc"]));
+    assert_eq!(preview["written"], false);
+    assert_eq!(
+        cli.run(&args, &s.admin).error_json()["error"]["code"],
+        "CONFIRMATION_REQUIRED"
+    );
+    assert!(!dir.exists());
+    let apply = [&args[..], &["--yes"]].concat();
+    let result = cli.ok(&apply, &s.admin);
+    assert_eq!(result.json()["written"], true);
+    assert!(!result.stdout.contains(&s.admin));
+    assert_eq!(cli.ok(&args, &s.admin).json()["changed"], false);
+    let pip = std::fs::read_to_string(dir.join("pip.conf")).unwrap();
+    let twine = std::fs::read_to_string(dir.join(".pypirc")).unwrap();
+    assert!(pip.contains(&format!("index-url = {}/pypi/py/simple/", s.url)));
+    assert!(!pip.contains("pypi.org"));
+    assert!(twine.contains(&format!("repository = {}/pypi/py/", s.url)));
+    assert!(!twine.contains("password"));
+    assert!(!cli.files_contain(&s.admin));
+    let check = [
+        "doctor",
+        "--feed",
+        "py",
+        "--config",
+        ".onepack-python",
+        "--json",
+    ];
+    let report = cli.ok(&check, &s.admin).json();
+    for name in ["pypi-index", "python-config", "python-sources"] {
+        assert!(
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == name && c["status"] == "ok")
+        )
+    }
+    std::fs::remove_file(dir.join("pip.conf")).unwrap();
+    assert_eq!(cli.run(&check, &s.admin).code, 10);
+    assert_eq!(
+        cli.ok(&apply, &s.admin).json()["additions"],
+        json!(["pip.conf"])
+    );
+    let custom = cli
+        .command(
+            &[
+                &apply[..],
+                &["--config", "custom", "--token-env", "PY_READER"],
+            ]
+            .concat(),
+        )
+        .env("PY_READER", &s.admin)
+        .output()
+        .unwrap();
+    assert!(custom.status.success() && cli.cwd.path().join("custom/.pypirc").is_file());
+}
+
+#[test]
+fn python_rejects_private_source_overrides_without_reporting_their_values() {
+    let s = server();
+    let cli = Cli::new();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "py", "--format", "pypi"], &s.admin);
+    let dir = cli.cwd.path().join(".onepack-python");
+    let init = ["python", "init", "--feed", "py", "--yes", "--json"];
+    let check = ["doctor", "--feed", "py", "--json"];
+    cli.ok(&init, &s.admin);
+    let foreign = format!("https://user:{}@other.test/simple/", s.reader);
+    for var in [
+        "PIP_CONFIG_FILE",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_FIND_LINKS",
+        "PIP_TRUSTED_HOST",
+        "TWINE_REPOSITORY_URL",
+    ] {
+        let out = cli
+            .command(&check)
+            .env("ONEPACK_TOKEN", &s.admin)
+            .env(var, &foreign)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(10));
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert!(report.contains("PYTHON_SOURCE_OVERRIDE") && report.contains(var));
+        for secret in [&s.reader, &s.admin] {
+            assert!(
+                !report.contains(secret) && !String::from_utf8_lossy(&out.stderr).contains(secret)
+            )
+        }
+    }
+    for (file, contents) in [
+        (
+            "pip.conf",
+            format!("[global]\nextra-index-url = {foreign}\n"),
+        ),
+        (".pypirc", format!("[onepack]\npassword = {}\n", s.reader)),
+    ] {
+        let path = dir.join(file);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        for (cmd, code) in [(&init[..], 2), (&check[..], 10)] {
+            let result = cli.run(cmd, &s.admin);
+            assert_eq!(result.code, code);
+            let output = result.stdout + &result.stderr;
+            assert!(output.contains("INVALID_PYTHON_CONFIG"));
+            assert!(
+                !output.contains(&s.admin)
+                    && !output.contains(&s.reader)
+                    && !output.contains("other.test")
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        std::fs::write(&path, original).unwrap();
+    }
+}
+
+#[test]
+fn python_requires_capability_access_format_and_live_credentials_before_writing() {
+    let cli = Cli::new();
+    let s = server();
+    context(&cli, &s);
+    cli.ok(&["feed", "create", "py", "--format", "pypi"], &s.admin);
+    let old = old_server(Some(
+        json!({"server_version":"old","api_version":1,"capabilities":["feeds","formats","formats.nuget"]}),
+    ));
+    let expired = server_with_ttl(-1);
+    for (base, feed, token, exit, code) in [
+        (&old, "py", &s.admin, 8, "CAPABILITY_MISSING"),
+        (&s.url, "internal", &s.admin, 2, "FEED_FORMAT_MISMATCH"),
+        (&s.url, "py", &s.reader, 5, "FEED_NOT_FOUND"),
+        (&expired.url, "py", &expired.admin, 3, "AUTH_REQUIRED"),
+    ] {
+        let r = cli.run(
+            &[
+                "python", "init", "--feed", feed, "--yes", "--json", "--url", base,
+            ],
+            token,
+        );
+        assert_eq!(r.code, exit);
+        assert_eq!(r.error_json()["error"]["code"], code);
+        assert!(!r.stdout.contains(token) && !r.stderr.contains(token));
+        if exit == 3 || exit == 8 {
+            assert!(r.error_json()["error"]["action"].is_string())
+        }
+    }
+    let r = cli.run(
+        &["doctor", "--feed", "py", "--url", &expired.url, "--json"],
+        &expired.admin,
+    );
+    assert_eq!(r.code, 10);
+    assert!(r.stdout.contains("AUTH_REQUIRED") && !r.stdout.contains(&expired.admin));
+    assert!(!cli.cwd.path().join(".onepack-python").exists());
+}
+
+#[test]
+fn python_diagnoses_an_unavailable_or_invalid_index_without_exposing_proxy_text() {
+    use axum::{Json, Router, response::Redirect, routing::get};
+    let cli = Cli::new();
+    let server = |enabled: bool| {
+        let caps = if enabled {
+            vec!["formats", "formats.pypi"]
+        } else {
+            vec!["formats"]
+        };
+        let router=Router::new()
+            .route("/api/v1/capabilities",get(move ||async move{Json(json!({"api_version":1,"server_version":"fixture","capabilities":caps}))}))
+            .route("/api/v1/whoami",get(||async{Json(json!({"principal":"admin","kind":"user","administrator":true,"token_id":"fixture","grants":[]}))}))
+            .route("/api/v1/feeds/{name}",get(|axum::extract::Path(name):axum::extract::Path<String>|async move{
+                Json(json!({"name":name,"format":"pypi","created_at":"today","versions":0,"storage_bytes":0}))
+            }))
+            .route("/pypi/invalid/simple/",get(||async{"<html>private proxy text</html>"}))
+            .route("/pypi/denied/simple/",get(||async{(axum::http::StatusCode::UNAUTHORIZED,"private proxy text")}))
+            .route("/pypi/redirect/simple/",get(||async{Redirect::temporary("/elsewhere")}))
+            .route("/elsewhere",get(||async{Json(json!({"meta":{"api-version":"1.0"},"projects":[]}))}));
+        serve_fixture(router)
+    };
+    let old = server(false);
+    let broken = server(true);
+    for (url, feed, code) in [
+        (&old, "py", "CAPABILITY_MISSING"),
+        (&broken, "invalid", "INVALID_RESPONSE"),
+        (&broken, "denied", "AUTH_REQUIRED"),
+        (&broken, "redirect", "PYPI_INDEX_UNAVAILABLE"),
+    ] {
+        for args in [vec!["doctor"], vec!["python", "init", "--yes"]] {
+            let flags = ["--feed", feed, "--url", url, "--json"];
+            let result = cli.run(&[&args[..], &flags].concat(), "opk_example_hidden");
+            if args[0] == "doctor" {
+                assert_eq!(result.code, 10)
+            } else {
+                assert_ne!(result.code, 0)
+            }
+            let output = result.stdout + &result.stderr;
+            assert!(
+                output.contains(code) && output.contains("action"),
+                "{output}"
+            );
+            assert!(
+                !output.contains("private proxy text") && !output.contains("opk_example_hidden")
+            );
+        }
+    }
+    assert!(!cli.cwd.path().join(".onepack-python").exists());
 }

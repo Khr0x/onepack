@@ -179,6 +179,8 @@ pub async fn track(req: Request, next: Next) -> Response {
         _ if is_probe(req.uri().path()) => "probe",
         Surface::Admin => "admin",
         Surface::NuGet => "nuget",
+        Surface::Npm => "npm",
+        Surface::PyPi => "pypi",
     };
     let method = method_label(req.method());
     let started = Instant::now();

@@ -3,7 +3,7 @@
 //! (ADR-014).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek};
 use std::time::{Duration, Instant};
 
 use quick_xml::escape::resolve_xml_entity;
@@ -287,7 +287,7 @@ fn read_nuspec_within<R: Read + Seek>(
 ) -> Result<Vec<u8>, PackageError> {
     // The number of entries is checked before the ZIP reader reserves memory
     // for the whole central directory.
-    if declared_entries(&mut nupkg)
+    if onepack_archive::declared_entries(&mut nupkg)
         .map_err(|e| PackageError::NotAZip(e.into()))?
         .is_some_and(|n| n > limits.max_entries)
     {
@@ -361,52 +361,6 @@ fn read_nuspec_within<R: Read + Seek>(
     }
     deadline.check()?;
     Ok(bytes)
-}
-
-/// Number of entries declared by the end of central directory record (EOCD, or EOCD64
-/// in ZIP64). `None` if it is not found: the ZIP reader will return the error.
-fn declared_entries<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<u64>> {
-    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-    const EOCD_LEN: u64 = 22;
-    let len = r.seek(SeekFrom::End(0))?;
-    // The EOCD is at the end, followed by a comment of up to 65535 bytes.
-    let window = len.min(EOCD_LEN + u64::from(u16::MAX));
-    r.seek(SeekFrom::Start(len - window))?;
-    let mut tail = vec![0; window as usize];
-    r.read_exact(&mut tail)?;
-    r.rewind()?;
-
-    let Some(pos) = (0..tail.len().saturating_sub(EOCD_LEN as usize - 1))
-        .rev()
-        .find(|&p| tail[p..p + 4] == EOCD)
-    else {
-        return Ok(None);
-    };
-    let entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
-    if entries != u16::MAX {
-        return Ok(Some(u64::from(entries)));
-    }
-
-    // ZIP64: the locator (20 bytes) precedes the EOCD and points to the EOCD64.
-    const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
-    const EOCD64: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
-    if pos < 20 || tail[pos - 20..pos - 16] != LOCATOR {
-        return Ok(None);
-    }
-    let offset = u64::from_le_bytes(tail[pos - 12..pos - 4].try_into().expect("8 bytes"));
-    if offset.saturating_add(40) > len {
-        return Ok(None);
-    }
-    let mut record = [0; 40];
-    r.seek(SeekFrom::Start(offset))?;
-    r.read_exact(&mut record)?;
-    r.rewind()?;
-    if record[..4] != EOCD64 {
-        return Ok(None);
-    }
-    Ok(Some(u64::from_le_bytes(
-        record[32..40].try_into().expect("8 bytes"),
-    )))
 }
 
 /// Rejects paths that, when extracted by a client, would escape the package directory or
@@ -979,8 +933,14 @@ mod tests {
     #[test]
     fn declared_entry_count_is_read_before_parsing() {
         let bytes = nupkg(&[("a", "1"), ("b", "2"), ("A.nuspec", NUSPEC)]);
-        assert_eq!(declared_entries(&mut Cursor::new(&bytes)).unwrap(), Some(3));
-        assert_eq!(declared_entries(&mut Cursor::new(b"no zip")).unwrap(), None);
+        assert_eq!(
+            onepack_archive::declared_entries(&mut Cursor::new(&bytes)).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            onepack_archive::declared_entries(&mut Cursor::new(b"no zip")).unwrap(),
+            None
+        );
     }
 
     #[test]

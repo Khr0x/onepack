@@ -410,3 +410,41 @@ async fn concurrent_http_publishes_confirm_exactly_one() {
     .await;
     assert_eq!(body, created[0]);
 }
+
+#[tokio::test]
+async fn nuget_routes_hide_other_formats_even_from_admins() {
+    let (router, dir) = server().await;
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("metadata.sqlite")),
+    )
+    .await
+    .unwrap();
+    let package = nupkg("Hemia.Core", "1.0.0");
+    for format in ["npm", "pypi"] {
+        let feed_id: i64 =
+            sqlx::query_scalar("INSERT INTO feed (name, format) VALUES (?, 'nuget') RETURNING id")
+                .bind(format)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO feed_format (feed_id, format) VALUES (?, ?)")
+            .bind(feed_id)
+            .bind(format)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&router, &format!("/nuget/{format}/v3/index.json"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(push(&router, format, &package).await, StatusCode::NOT_FOUND);
+    }
+    let invalid = sqlx::query("UPDATE feed_format SET format = 'unknown'")
+        .execute(&db)
+        .await
+        .unwrap_err();
+    assert!(invalid.as_database_error().unwrap().is_check_violation());
+    db.close().await;
+}

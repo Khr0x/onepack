@@ -218,3 +218,42 @@ async fn mutations_are_audited() {
         ]
     );
 }
+
+#[tokio::test]
+async fn invalid_stored_patterns_cannot_turn_into_unrestricted_grants() {
+    let (store, dir) = store().await;
+    let feed = store
+        .create_feed_with_format(
+            &FeedName::parse("js").unwrap(),
+            onepack_core::FeedFormat::Npm,
+            "test",
+        )
+        .await
+        .unwrap();
+    let ci = principal(&store, "ci", false).await;
+    store
+        .set_grant(
+            &ci,
+            &feed,
+            Role::Publisher,
+            &[PublishPattern::parse("@acme/*").unwrap()],
+            "test",
+        )
+        .await
+        .unwrap();
+    let token = store.create_token(&ci, None, 3600, "test").await.unwrap();
+    let auth = valid(store.authenticate(&token.token).await.unwrap());
+    assert!(auth.check_publish(feed.id, "@acme/widgets").is_ok());
+    assert!(auth.check_publish(feed.id, "@other/widgets").is_err());
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("metadata.sqlite")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE grant_publish_pattern SET pattern = 'broken**'")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    assert!(store.authenticate(&token.token).await.is_err());
+}

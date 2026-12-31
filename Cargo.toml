@@ -17,6 +17,9 @@ publish = false
 [workspace.dependencies]
 onepack-core = { path = "crates/core" }
 onepack-nuget = { path = "crates/nuget" }
+onepack-pypi = { path = "crates/pypi" }
+onepack-archive = { path = "crates/archive" }
+onepack-npm = { path = "crates/npm" }
 onepack-storage = { path = "crates/storage" }
 onepack-api-client = { path = "crates/api-client" }
 onepack-server = { path = "crates/server" }

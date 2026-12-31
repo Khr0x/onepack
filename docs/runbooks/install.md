@@ -112,7 +112,7 @@ The image listens on `0.0.0.0:8080` (API and NuGet) and `0.0.0.0:9464` (metrics 
 
 Examples in [`packaging/proxy/`](../../packaging/proxy/): [Nginx](../../packaging/proxy/nginx.conf) and [Caddy](../../packaging/proxy/Caddyfile). Both:
 
-- terminate TLS and forward **everything** to onepackd, which authenticates and authorizes each request. They never serve the data directory directly ([ADR-018](../../roadmap/adr-mvp.md#adr-018));
+- terminate TLS and forward **everything** to onepackd, which authenticates and authorizes each request. They never serve the data directory directly ([ADR-018](../adr/README.md#adr-018));
 - accept bodies up to the maximum package size and stream uploads and downloads without buffering;
 - assume `ONEPACK_PUBLIC_URL` equals the public URL and `ONEPACK_IP_RATE_LIMIT=0`, because behind the proxy all requests arrive with its IP. The per-IP limit is applied at the proxy (Nginx) or in the firewall.
 

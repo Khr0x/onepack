@@ -179,10 +179,16 @@ impl Store {
         .flatten())
     }
 
-    pub async fn versions_missing_metadata(&self) -> Result<Vec<MissingMetadata>, StoreError> {
+    pub async fn versions_missing_metadata(
+        &self,
+        format: onepack_core::FeedFormat,
+    ) -> Result<Vec<MissingMetadata>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, blob_sha256 FROM package_version WHERE metadata IS NULL ORDER BY id",
+            "SELECT v.id, v.blob_sha256 FROM package_version v
+             LEFT JOIN feed_format ff ON ff.feed_id = v.feed_id
+             WHERE v.metadata IS NULL AND coalesce(ff.format, 'nuget') = ? ORDER BY v.id",
         )
+        .bind(format.as_str())
         .fetch_all(&self.reader)
         .await?;
         Ok(rows

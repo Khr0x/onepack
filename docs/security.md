@@ -1,18 +1,93 @@
 # Package and abuse security
 
-> Phase 5 ([ADR-013](../roadmap/adr-mvp.md#adr-013), [ADR-014](../roadmap/adr-mvp.md#adr-014), [ADR-018](../roadmap/adr-mvp.md#adr-018)).
-> Last updated: 2026-10-04
+> Phase 5 ([ADR-013](adr/README.md#adr-013), [ADR-014](adr/README.md#adr-014), [ADR-018](adr/README.md#adr-018)).
+> Last updated: 2026-12-31
 
 ## What the registry does and does not do
 
-- Treats every `.nupkg` as **untrusted content**: it inspects it with a bounded budget, never extracts it to disk, and never executes or downloads anything the package references.
+- Treats every `.nupkg`, npm `.tgz`, Python wheel and sdist as **untrusted content**: it inspects it with a bounded budget, never extracts it to disk, and never executes or downloads anything the package references.
 - **Does not analyze malware.** A package that passes inspection may contain malicious code.
 - **Does not validate signature trust.** Signed packages are stored and served byte for byte, without checking the certificate.
 - **Blocking a version does not delete copies already downloaded** into client caches (`~/.nuget/packages`, HTTP caches, CI agents) or mirrors. After an incident, those caches must be cleaned separately.
 
-## Package inspection
+## Python inspection and access
 
-Every upload goes through these checks before anything is stored. All of them are configured in `onepackd serve` (flag or environment variable):
+Every request requires a token in the Basic password over HTTPS. The server
+checks feed access before returning the index or an artifact and checks
+publication patterns against the normalized project key. It inspects the
+archive without executing `setup.py`, a build backend or hooks. Clients
+can execute package code when building or installing. Prefer pinned wheel
+hashes from a trusted build. Avoid combining private and public sources with
+[`--extra-index-url`](https://pip.pypa.io/en/stable/cli/pip_install/). A public
+package with the same name could otherwise satisfy a private dependency.
+
+[Python setup](cli.md#private-python-feeds) uses project-specific files
+without tokens. Keep shell tracing disabled. Supply the Twine password in
+the publishing process environment and the reader credential in a protected
+temporary netrc file. Review the destination and project files before running
+clients in a trusted directory. The CLI only probes the configured server.
+
+The default compressed limit is 100 MiB per distribution. Text parts share
+a 1 MiB budget. Inspection uses shared slots and a 30-second deadline, at
+most 20,000 ZIP entries or 50,000 tar entries, 512 MiB of declared ZIP
+expansion or actual gzip output, and 1 MiB for METADATA or PKG-INFO.
+Only the wheel metadata is decompressed. Source archives must have one gzip
+member and a single root. Unsafe paths, duplicates, links, encrypted ZIP
+entries and special tar entries are rejected. The embedded identity must
+agree with the multipart fields and filename. Quotas count each version
+once and all its files by size.
+
+| HTTP | Stable Python error codes |
+|---|---|
+| 400 | PUBLISH_BODY_INVALID, FILENAME_MISMATCH, WHEEL_INVALID, SDIST_INVALID, PACKAGE_UNSAFE_PATH, METADATA_INVALID |
+| 401, 403 | AUTH_REQUIRED, AUTH_SCOPE_MISSING, AUTH_PREFIX_DENIED, FEED_QUOTA_VERSIONS |
+| 404 | FEED_NOT_FOUND, PACKAGE_NOT_FOUND |
+| 409, 410 | VERSION_FILE_CONFLICT, PACKAGE_BLOCKED |
+| 413 | PACKAGE_LIMIT_EXCEEDED, PACKAGE_TOO_LARGE, FEED_QUOTA_STORAGE |
+| 408, 429, 503 | UPLOAD_TIMEOUT, RATE_LIMITED, UPLOADS_BUSY |
+
+Errors include JSON fields `code`, `reason` and `error`. Run
+`cargo test --locked -p onepack-server --test pypi_api` for generated
+archive fixtures, authorization, quotas, auditing and concurrent writes.
+
+## npm inspection and access
+
+The `/npm/{feed}/` surface accepts Bearer tokens. Authentication precedes
+metadata and blob access. A missing or revoked token receives 401. A private
+or mismatched feed receives 404. Publication and dist-tag mutations require
+publish access and the package must match the grant. The registry audits the
+actor and token ID. Keep tokens scoped to the registry path in [npmrc](cli.md#private-npm-feeds).
+
+The server stages the JSON body with a budget of four bytes per three
+compressed bytes (rounded up) plus 1 MiB. It streams one base64 attachment
+into staging under the configured package limit (100 MiB by default).
+The shared upload and inspection slots also apply to npm. Inspection has a
+30-second ceiling, 512 MiB of actual expanded bytes and 50,000 tar entries.
+The `package/package.json` limit is 1 MiB and 64 levels. Inspection rejects
+links, devices, sparse files, unsafe paths, case-insensitive duplicates,
+truncated or multi-member gzip and mismatched package identities.
+The server generates SHA-512 integrity and a legacy SHA-1 checksum from the
+received tarball. Blob storage uses SHA-256. Clients may execute lifecycle
+scripts when installing packages. Use their `--ignore-scripts` option as needed.
+
+| HTTP | npm error codes |
+|---|---|
+| 400 | `PUBLISH_BODY_INVALID`, `TARBALL_INVALID`, `PACKAGE_UNSAFE_PATH`, `DIST_TAG_INVALID`, `DIST_TAG_PROTECTED` |
+| 401 | `AUTH_REQUIRED` |
+| 403 | `AUTH_SCOPE_MISSING`, `AUTH_PREFIX_DENIED`, `FEED_QUOTA_VERSIONS` |
+| 404 | `FEED_NOT_FOUND`, `PACKAGE_NOT_FOUND`, `VERSION_NOT_FOUND` |
+| 408 / 409 / 410 | `UPLOAD_TIMEOUT` / `VERSION_EXISTS` / `PACKAGE_BLOCKED` |
+| 413 | `PACKAGE_LIMIT_EXCEEDED`, `PACKAGE_TOO_LARGE`, `FEED_QUOTA_STORAGE` |
+| 429 / 503 | `RATE_LIMITED` / `UPLOADS_BUSY`, `MAINTENANCE` |
+| 500 / 507 | `INTERNAL` / `STORAGE_FULL` |
+
+Run `cargo test --locked -p onepack-npm` for generated adversarial fixtures
+and `cargo test --locked -p onepack-server --test npm_api` for HTTP, auditing,
+quotas, tag conflicts and cleanup after rejection.
+
+## NuGet package inspection
+
+Every NuGet upload goes through these checks before anything is stored. All of them are configured in `onepackd serve` (flag or environment variable):
 
 | Limit | Flag | Default |
 |---|---|---|
@@ -64,7 +139,7 @@ Publication rejections are audited (`package.publish`, `denied`, with the code).
 
 - The upload slot is acquired **before reading the body**: a burst receives `503` without creating staging files or pending tasks.
 - The per-IP limit is applied **before authentication**, so it also throttles token brute force. The per-principal limit is applied afterwards.
-- The IP is the socket IP. Behind a reverse proxy, all requests share the proxy IP because the server does not trust `X-Forwarded-For` ([ADR-018](../roadmap/adr-mvp.md#adr-018)). In that deployment, enforce the IP limit at the proxy, and raise `--ip-rate-limit` or disable it with `0`.
+- The IP is the socket IP. Behind a reverse proxy, all requests share the proxy IP because the server does not trust `X-Forwarded-For` ([ADR-018](adr/README.md#adr-018)). In that deployment, enforce the IP limit at the proxy, and raise `--ip-rate-limit` or disable it with `0`.
 - A `restore` of a large solution makes several requests per package. The default bursts absorb it; tune them if CI agents share a credential.
 - Counters live in memory and are lost on restart. Their size is bounded: with more than 100,000 keys, inactive clients are forgotten.
 
@@ -79,7 +154,7 @@ onepackd feed show internal --data-dir ./data
 
 ## Version blocking
 
-`availability` is independent of `listed` ([ADR-013](../roadmap/adr-mvp.md#adr-013)):
+`availability` is independent of `listed` ([ADR-013](adr/README.md#adr-013)):
 
 | | Search | Flat container and registries | Download |
 |---|---|---|---|
