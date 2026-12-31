@@ -109,6 +109,8 @@ class Drill:
                                     "--expires-in-days", "1", issue=True)
 
     def build(self):
+        if os.environ.get("GITHUB_ACTIONS"):
+            (self.root / "global.json").write_text('{"sdk":{"version":"8.0.301","rollForward":"disable"}}')
         sdk = self.run("dotnet", "--version")
         self.tfm = "net" + sdk.split(".")[0] + ".0"
         print("SDK", sdk, self.run("node", "--version"), "npm", self.run("npm", "--version"),

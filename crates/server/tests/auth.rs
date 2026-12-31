@@ -342,13 +342,6 @@ async fn revoked_and_expired_tokens_stop_working_immediately() {
         StatusCode::OK
     );
 
-    let id = &env.reader[4..20];
-    assert!(env.store.revoke_token(id, "test").await.unwrap());
-    assert_eq!(
-        env.get(index, Auth::Basic(&env.reader)).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-
     let p = env.store.principal("reader").await.unwrap().unwrap();
     let expired = env
         .store
@@ -356,10 +349,25 @@ async fn revoked_and_expired_tokens_stop_working_immediately() {
         .await
         .unwrap()
         .token;
-    assert_eq!(
-        env.get(index, Auth::Basic(&expired)).await.0,
-        StatusCode::UNAUTHORIZED
+    assert!(
+        env.store
+            .revoke_token(&env.reader[4..20], "test")
+            .await
+            .unwrap()
     );
+    for token in [&env.reader, &expired] {
+        for (path, auth) in [
+            (index, Auth::Basic(token)),
+            ("/npm/internal/widgets", Auth::Bearer(token)),
+            ("/pypi/internal/simple/", Auth::Basic(token)),
+        ] {
+            assert_eq!(
+                env.get(path, auth).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 # Performance
 
 > Phase 7. Real results: unmet targets are documented, not hidden.
-> Last updated: 2026-10-16
+> Last updated: 2026-12-31
 
 ## Method
 
@@ -17,9 +17,41 @@
 There are two modes:
 
 - **Native**: `scripts/bench.py`.
-- **Target profile**: `scripts/bench.py --docker` runs onepackd in the [image](../packaging/container/Containerfile) with `--cpus 2 --memory 1g`. Memory is read from the cgroup (anonymous memory, no page cache). CI runs it on every push to `main` and manually with *Run workflow* (job *Benchmark*; it does not run on PRs) and publishes the report in the job summary and in the `bench-results` artifact.
+- **Target profile**: `scripts/bench.py --docker` runs onepackd in the [image](../packaging/container/Containerfile) with `--cpus 2 --memory 1g`. Memory is read from the cgroup (anonymous memory, no page cache). CI runs the mixed profile on pull requests, pushes to main and branches under the ci/ prefix, and manual runs.
 
 `--large-mib N` changes the size of the large package (200 MiB by default).
+
+## Mixed profile
+
+Run `python3 scripts/bench.py --docker --mixed --out bench-results.json`
+from a clean checkout with the [CI clients](compatibility.md#joint-ci-acceptance),
+including the Python fixture tools. CI uses SDK 8.0.301, Node 24.16.0 with
+npm 11.15.0 and Python 3.14.6 with pip 26.3.1 and Twine 7.0.0.
+
+The release container serves all three private feeds. After loading the
+1,000 NuGet versions, the script publishes a dependent NuGet package and
+two packages each for npm and PyPI. Separate publisher and reader accounts
+exercise dotnet restore, npm install and ci, Twine upload and pip install.
+Each uses a fresh cache or disables caching. A client failure stops the job.
+
+Six authenticated resources share 16 readers for 15 seconds. Four are the
+NuGet reference endpoints. The others are the npm package document and
+the PyPI Simple project page. The server runs with request rate limits
+disabled for the measurement. The 200 MiB upload and download remain
+NuGet-only. This workload measures concurrent reads on a mixed registry
+with small npm and PyPI catalogs. It cannot predict large catalog costs
+for those adapters or establish a memory bound across all upload sizes.
+
+The CI job summary and `bench-results.json` identify the commit, host,
+clients, latency percentiles, throughput, memory and transfer samples.
+Linux runners use anonymous cgroup memory and CPU seconds during the
+metadata load. Divide CPU seconds by elapsed seconds for average cores.
+Docker Desktop may only expose slower Docker stats sampling. Local results
+from that fallback are unsuitable for checking short transfer peaks.
+
+The job fails on missing cells, invalid measurements or any metadata
+error. Timing and memory goals are reported for review on shared runners.
+The older NuGet-only measurements below describe different workloads.
 
 ## Results
 

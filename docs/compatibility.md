@@ -5,6 +5,28 @@
 >
 > Last updated: 2026-12-31
 
+## Joint CI acceptance
+
+The [CI workflow](../.github/workflows/ci.yml) requires the following ten client
+jobs, the Rust and operations checks, the two NuGet recovery jobs, mixed
+recovery and the [shared-server benchmark](performance.md#mixed-profile).
+Each successful client job uploads a `cell-*` artifact containing the tested
+checkout SHA. The final job rejects missing cells, failed or skipped jobs,
+mismatched commits, missing measurements and metadata request errors.
+
+| Platform | Required checks |
+|---|---|
+| Ubuntu 24.04 | .NET 8, .NET 10 behind a TLS proxy, each of the three npm and three Python combinations below |
+| macOS 15 | .NET 10 and the native keychain |
+| Windows 2025 | .NET 8, nuget.exe and the native credential manager |
+
+For a given commit, check the **NuGet, npm and PyPI acceptance** job in its
+[CI run](https://github.com/Khr0x/onepack/actions/workflows/ci.yml). It prints
+the ten cells and SHA. The `bench-results` artifact identifies the exact mixed
+clients, host, resource measurements and commit. On pull requests this is
+the checkout of the test merge. SDK 8 and 10 matrix jobs use their latest
+available feature bands. The mixed profile pins SDK 8.0.301.
+
 ## Mixed registry recovery
 
 The [mixed registry drill](runbooks/recovery-test.md#mixed-registry-drill)
@@ -13,12 +35,12 @@ Docker Desktop. The source upgraded a schema 5 NuGet backup to schema 7.
 The Linux target restored the mixed snapshot and served byte-identical
 packages to .NET SDK 8.0.301, npm 11.15.0 on Node 24.16.0 and pip 26.3.1
 on Python 3.14.6. All clients ran on macOS. This result covers one
-local configuration. The full remote CI matrix remains unverified.
+local configuration. See the CI evidence above for other environments.
 
 ## Python client checks
 
 Local conformance runs on macOS arm64 with Python 3.14.6 on 2026-12-31
-used the combinations below. Remote Linux CI confirmation is pending.
+used the combinations below.
 
 | pip | Twine | Local scenarios |
 |---|---|---|
@@ -44,7 +66,7 @@ ZIP sdist support. Other Python clients remain unverified.
 
 The following combinations passed locally on macOS arm64 on 2026-12-31.
 The [CI matrix](../.github/workflows/ci.yml) runs the same script on Linux.
-These results apply to the local schema 7 build. Remote CI confirmation is pending.
+These results apply to the local schema 7 build.
 
 | Node.js | npm | Local result |
 |---|---|---|

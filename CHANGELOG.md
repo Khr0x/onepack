@@ -14,6 +14,8 @@ Release notes for a tag are generated from the matching version section by
 
 ### Added
 
+- [Joint registry acceptance](docs/compatibility.md#joint-ci-acceptance) checks ten client combinations, mixed recovery and private dependency resolution on a shared release server. CI records CPU, memory and latency by commit.
+
 - A [mixed registry recovery drill](docs/runbooks/recovery-test.md#mixed-registry-drill)
   verifies the upgrade from a NuGet-only backup, concurrent publication,
   crash recovery, isolation and clean downloads after restoring on Linux.
