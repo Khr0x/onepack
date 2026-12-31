@@ -7,9 +7,11 @@ mod config;
 mod credentials;
 mod doctor;
 mod error;
+mod npm;
 mod nuget;
 mod nuget_config;
 mod output;
+mod python;
 
 use std::path::PathBuf;
 
@@ -98,12 +100,18 @@ enum Command {
     /// Audit log (admin).
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Configure the native npm client for a private feed.
+    #[command(subcommand)]
+    Npm(npm::NpmCommand),
+    /// Configure pip and Twine for a private Python feed.
+    #[command(subcommand)]
+    Python(python::PythonCommand),
     /// NuGet client configuration.
     #[command(subcommand)]
     Nuget(NugetCommand),
     /// Runs a command with the feed's NuGet credentials set only in its environment.
     Exec(ExecArgs),
-    /// Diagnoses connection, TLS, credential, permissions and NuGet configuration.
+    /// Diagnoses connection, TLS, credential, permissions and per-feed configuration.
     Doctor(DoctorArgs),
     /// Shell completion script.
     Completion {
@@ -141,8 +149,12 @@ pub enum ContextCommand {
 
 #[derive(Subcommand)]
 pub enum FeedCommand {
-    /// Creates a feed.
-    Create { name: String },
+    /// Creates a feed with an immutable format. Package protocols depend on the server.
+    Create {
+        name: String,
+        #[arg(long, default_value = "nuget", value_parser = ["nuget", "npm", "pypi"])]
+        format: String,
+    },
     /// Lists the feeds visible to the credential.
     List,
     /// Shows a feed with its usage and quotas.
@@ -363,13 +375,16 @@ pub enum ScopeArg {
 
 #[derive(Args)]
 pub struct DoctorArgs {
-    /// Feed to check (permissions, service index, NuGet.Config).
+    /// Feed to check for access and protocol-specific configuration.
     #[arg(long)]
     pub feed: Option<String>,
     /// Permission the credential must have on the feed.
     #[arg(long, value_enum, default_value = "read")]
     pub require: ScopeArg,
-    /// NuGet.Config to check (defaults to the one in the current directory or its parents).
+    /// Check the registry mapping for this npm scope, e.g. @acme.
+    #[arg(long, requires = "feed", value_parser = npm::scope)]
+    pub scope: Option<String>,
+    /// NuGet.Config, .npmrc or the directory containing pip.conf and .pypirc.
     #[arg(long)]
     pub config: Option<PathBuf>,
 }
@@ -421,6 +436,8 @@ fn run(command: Command, global: Global, out: Out) -> error::CliResult<i32> {
         Command::Grant(cmd) => commands::grant(&app, cmd),
         Command::Package(cmd) => commands::package(&app, cmd),
         Command::Audit(cmd) => commands::audit(&app, cmd),
+        Command::Python(cmd) => python::init(&app, cmd),
+        Command::Npm(cmd) => npm::init(&app, cmd),
         Command::Nuget(cmd) => nuget::init(&app, cmd),
         Command::Exec(args) => nuget::exec(&app, args),
         Command::Doctor(args) => doctor::run(&app, args),

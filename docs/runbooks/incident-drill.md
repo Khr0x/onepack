@@ -1,7 +1,7 @@
 # Incident drill
 
 > Phase 8. Three incidents, in order and timed, on the pilot server. The automated version of this drill is [`scripts/e2e-acceptance.sh`](../../scripts/e2e-acceptance.sh), which runs on every change.
-> Last updated: 2026-10-04
+> Last updated: 2026-12-31
 
 Rules: only `onepack`, `onepackd` and the documentation. No web UI, no opening the database and no help from whoever wrote the code. Record the times and any deviation in [the log](../pilot/friction-log.md#incident-drill).
 
@@ -55,16 +55,18 @@ Follow [backup and restore](backup-restore.md#restore). In short, on the new mac
 ```bash
 onepackd restore --from /path/to/backup --data-dir /var/lib/onepack
 onepackd check --data-dir /var/lib/onepack
-sudo systemctl start onepackd        # or the container, with the same volume
-curl -fs https://packages.example.com/readyz
 ```
 
-1. Point DNS or the reverse proxy to the new machine if it changed.
-2. Re-run the CI pipeline **without changing its token**: credentials travel in the backup.
-3. Anything published after the backup is lost: publish it again from CI (`onepack package push --skip-existing-identical` avoids conflicts with what was kept).
-4. Security changes made after the backup are lost too: **repeat the revocations and blocks** you made after the backup (check your incident notes; the restored audit log does not include them).
+1. Keep the destination isolated and [replay the incident log](backup-restore.md#before-reopening-the-registry)
+   before directing clients to it. Verify revoked tokens, blocked downloads,
+   grants and the restored audit trail.
+2. Check `/readyz` and restore a project using a still-authorized credential
+   with empty caches. Compare the packages against known hashes.
+3. Switch DNS or the proxy to the recovered service. Reconcile later
+   publications with CI artifacts and the incident log.
 
-**Done when:** `/readyz` answers `ready`, the pipeline restores and `onepackd check` reports no errors.
+**Done when** the access controls are current, `/readyz` answers `ready`,
+the pipeline restores and `onepackd check` reports no errors.
 
 ## After the drill
 

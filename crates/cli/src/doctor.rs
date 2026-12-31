@@ -7,15 +7,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use onepack_api_client::client::{ClientError, TransportKind};
-use onepack_api_client::{Capabilities, WhoAmI};
+use onepack_api_client::{Feed, WhoAmI};
 use serde::Serialize;
 
-use crate::app::{App, DEFAULT_TIMEOUT, Target};
-use crate::credentials::token_id;
+use crate::app::{App, DEFAULT_TIMEOUT, Target, seg};
+use crate::credentials::{Source, token_id};
 use crate::error::{CliError, CliResult, exit};
 use crate::nuget::{feed_url, find_config_in};
 use crate::nuget_config::Document;
 use crate::{DoctorArgs, ScopeArg};
+use crate::{npm, python};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,6 +141,15 @@ fn same_url(a: &str, b: &str) -> bool {
 pub fn run(app: &App, args: DoctorArgs) -> CliResult<i32> {
     let mut checks = Checks(Vec::new());
     let target = match app.target() {
+        Ok(t) if t.url.contains(['@', '?', '#']) || t.url.contains(char::is_control) => {
+            checks.fail(
+                "url",
+                "INVALID_URL",
+                "unsafe registry URL",
+                "use the server base URL without userinfo, query or fragment",
+            );
+            None
+        }
         Ok(t) => {
             checks.ok(
                 "context",
@@ -208,6 +218,13 @@ fn diagnose(app: &App, args: &DoctorArgs, target: &Target, checks: &mut Checks) 
         );
         return;
     };
+    if let Some(feed) = args.feed.as_ref()
+        && args.scope.is_some()
+        && let Err(e) = npm::Registry::new(&target.url, feed, app.global.token_env.as_deref())
+    {
+        checks.fail_with("npm-config", e);
+        return;
+    }
     let addrs: Vec<_> = match (host.as_str(), port).to_socket_addrs() {
         Ok(a) => a.collect(),
         Err(e) => {
@@ -338,20 +355,25 @@ fn diagnose(app: &App, args: &DoctorArgs, target: &Target, checks: &mut Checks) 
     );
 
     // --- Server ---
-    match client.capabilities() {
-        Ok(Capabilities {
-            server_version,
-            api_version,
-            capabilities,
-        }) if capabilities.is_empty() => checks.warn(
+    let caps = match client.capabilities() {
+        Ok(caps) => caps,
+        Err(e) => {
+            checks.fail_with("server", e.into());
+            return;
+        }
+    };
+    if caps.capabilities.is_empty() {
+        checks.warn(
             "server",
             "CAPABILITY_MISSING",
             format!(
-                "onepackd {server_version} (API v{api_version}) without the full administrative API"
+                "onepackd {} (API v{}) without the full administrative API",
+                caps.server_version, caps.api_version
             ),
             "upgrade onepackd to use every CLI command",
-        ),
-        Ok(caps) => checks.ok(
+        );
+    } else {
+        checks.ok(
             "server",
             format!(
                 "onepackd {} (API v{}, {} capabilities)",
@@ -359,8 +381,7 @@ fn diagnose(app: &App, args: &DoctorArgs, target: &Target, checks: &mut Checks) 
                 caps.api_version,
                 caps.capabilities.len()
             ),
-        ),
-        Err(e) => checks.fail_with("server", e.into()),
+        );
     }
 
     let Some(feed) = &args.feed else {
@@ -425,6 +446,94 @@ fn diagnose(app: &App, args: &DoctorArgs, target: &Target, checks: &mut Checks) 
         Some(have) => checks.ok("permissions", format!("{} on {feed}", scope_name(have))),
     }
 
+    if role.is_none() {
+        return;
+    }
+    let details: Feed = match client.get(&format!("/feeds/{}", seg(feed))) {
+        Ok(details) => details,
+        Err(e) => {
+            checks.fail_with("format", e.into());
+            return;
+        }
+    };
+    let format = &details.format;
+    let available = caps.serves(format);
+    if !available {
+        checks.fail(
+            "format",
+            "CAPABILITY_MISSING",
+            format!(
+                "{feed} is a {format} feed, but the server does not advertise formats.{format}"
+            ),
+            "use a server with the corresponding package adapter",
+        );
+    } else {
+        checks.ok("format", format!("{feed} uses {format}"));
+    }
+    if args.scope.is_some() && format != "npm" {
+        checks.fail(
+            "npm-config",
+            "FEED_FORMAT_MISMATCH",
+            "--scope requires an npm feed",
+            "choose an npm feed or omit --scope",
+        );
+        return;
+    }
+    if available && format == "pypi" {
+        match python::Registry::new(&target.url, feed) {
+            Ok(registry) => {
+                match client.pypi_index(feed) {
+                    Ok(()) => checks.ok("pypi-index", "authenticated PyPI Simple API v1 index"),
+                    Err(e) => checks.fail_with("pypi-index", e.into()),
+                }
+                python_config_checks(args, &registry, checks);
+                if credential.source == Source::Keychain {
+                    checks.warn(
+                        "python-token",
+                        "PYTHON_NATIVE_CREDENTIALS",
+                        "pip and Twine do not read the Onepack keychain",
+                        "supply a reader credential to pip and a publisher credential to Twine",
+                    );
+                }
+            }
+            Err(e) => checks.fail_with("python-config", e),
+        }
+    }
+    if available && format == "npm" {
+        match npm::Registry::new(&target.url, feed, app.global.token_env.as_deref()) {
+            Ok(registry) => {
+                match client.npm_whoami(feed) {
+                    Ok(name) if name == me.principal => checks.ok(
+                        "npm-whoami",
+                        "npm and the administrative API confirmed the same principal",
+                    ),
+                    Ok(_) => checks.fail(
+                        "npm-whoami",
+                        "NPM_IDENTITY_MISMATCH",
+                        "the two endpoints returned different principals",
+                        "check the registry and proxy routing",
+                    ),
+                    Err(e) => checks.fail_with("npm-whoami", e.into()),
+                }
+                npm_config_checks(args, &registry, checks);
+                if credential.source == Source::Keychain {
+                    checks.warn(
+                        "npm-token",
+                        "NPM_TOKEN_ENV_MISSING",
+                        "native npm cannot access the Onepack keychain",
+                        "provide the feed token in ONEPACK_TOKEN when running npm",
+                    );
+                }
+            }
+            Err(e) => checks.fail_with("npm-config", e),
+        }
+    }
+    if format != "nuget" || !available {
+        checks.skip("service-index", "no active NuGet adapter for this feed");
+        checks.skip("nuget-config", "no active NuGet adapter for this feed");
+        return;
+    }
+
     // --- Service index ---
     let index_url = feed_url(&target.url, feed);
     match client.nuget_get(&index_url) {
@@ -472,6 +581,67 @@ fn diagnose(app: &App, args: &DoctorArgs, target: &Target, checks: &mut Checks) 
 
     // --- NuGet.Config ---
     nuget_config_checks(args.config.clone(), feed, &index_url, checks);
+}
+
+fn python_config_checks(args: &DoctorArgs, registry: &python::Registry, checks: &mut Checks) {
+    let dir = args
+        .config
+        .as_deref()
+        .unwrap_or(Path::new(python::DEFAULT_DIR));
+    let action = "run `onepack python init --feed <feed>` with the intended --config directory";
+    match registry.additions(dir) {
+        Ok(files) if files.is_empty() => checks.ok(
+            "python-config",
+            "pip.conf and .pypirc match the selected feed",
+        ),
+        Ok(files) if files.len() == 2 && args.config.is_none() => checks.warn(
+            "python-config",
+            "PYTHON_CONFIG_MISSING",
+            "no project configuration for pip or Twine",
+            action,
+        ),
+        Ok(_) => checks.fail(
+            "python-config",
+            "PYTHON_CONFIG_MISSING",
+            "the requested pip.conf or .pypirc is missing",
+            action,
+        ),
+        Err(e) => checks.fail_with("python-config", e),
+    }
+    match registry.environment(dir) {
+        Ok(()) => checks.ok(
+            "python-sources",
+            "no conflicting registry environment settings detected",
+        ),
+        Err(e) => checks.fail_with("python-sources", e),
+    }
+}
+
+fn npm_config_checks(args: &DoctorArgs, registry: &npm::Registry, checks: &mut Checks) {
+    let path = args.config.as_deref().unwrap_or(Path::new(".npmrc"));
+    let action = "run `onepack npm init` with --scope or --default-registry in the project";
+    match npm::read(path) {
+        Ok(Some(contents)) => match registry.check(&contents, args.scope.as_deref()) {
+            Ok(()) => checks.ok(
+                "npm-config",
+                "registry mapping and path-scoped token variable match the feed",
+            ),
+            Err(e) => checks.fail_with("npm-config", e),
+        },
+        Ok(None) if args.config.is_some() || args.scope.is_some() => checks.fail(
+            "npm-config",
+            "NPM_CONFIG_MISSING",
+            "the requested npm configuration is missing",
+            action,
+        ),
+        Ok(None) => checks.warn(
+            "npm-config",
+            "NPM_CONFIG_MISSING",
+            "no .npmrc in the current directory",
+            action,
+        ),
+        Err(e) => checks.fail_with("npm-config", e),
+    }
 }
 
 fn nuget_config_checks(explicit: Option<PathBuf>, feed: &str, url: &str, checks: &mut Checks) {

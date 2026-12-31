@@ -1,6 +1,6 @@
 # Spike report — Phase 1: NuGet compatibility
 
-> Date: 2026-10-04 · Roadmap: [Phase 1](../../roadmap/roadmap-mvp.md#phase-1--nuget-compatibility-spike) · Decision: [ADR-002](../../roadmap/adr-mvp.md#adr-002)
+> Date: 2026-10-04 · Decision: [ADR-002](../adr/README.md#adr-002)
 
 ## Question
 

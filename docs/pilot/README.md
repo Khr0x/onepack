@@ -1,11 +1,11 @@
 # Pilot
 
 > Phase 8. Plan to validate the MVP with a real team before tagging `v0.1.0`.
-> Last updated: 2026-10-04
+> Last updated: 2026-12-31
 
 The pilot answers one question: **can a team that did not write onepack install it, use it in their daily work and recover from an incident using only the documentation?** Anything that prevents this is an MVP blocker.
 
-The [decisive test](../../roadmap/roadmap-mvp.md#decisive-mvp-test) already runs automatically on every change ([`scripts/e2e-acceptance.sh`](../../scripts/e2e-acceptance.sh)). The pilot checks what a script cannot: that people complete it without help, on their own infrastructure and with their own projects.
+The [automated acceptance test](../../scripts/e2e-acceptance.sh) covers installation, publication, restore, credential revocation and recovery. The pilot checks what a script cannot: that people complete it without help, on their own infrastructure and with their own projects.
 
 ## Pilot team
 
@@ -52,12 +52,12 @@ There is no need to propose a fix: what they were trying to do, what happened an
 
 ## Exit criteria
 
-The pilot succeeds when, in addition to the [MVP exit criteria](../../roadmap/roadmap-mvp.md#mvp-close-criteria):
+The pilot succeeds when the team meets all of these conditions.
 
-- the team installed and published without direct help (or every bit of help is logged and fixed in the documentation);
-- the incident drill was completed and all three incidents were resolved with the runbooks;
-- at least one scheduled backup was restored on another machine;
-- no **MVP blocker** friction remains open.
+- The team installed and published without direct help (or every bit of help is logged and fixed in the documentation).
+- The team resolved all three incidents using the runbooks.
+- The team restored at least one scheduled backup on another machine.
+- No **MVP blocker** remains open.
 
 ## Retrospective
 
@@ -66,6 +66,4 @@ A 45-minute session at the end with these questions, with the answers summarised
 1. What would you do differently if you installed it again tomorrow?
 2. Which step in the documentation was unnecessary or missing?
 3. What would make you stop using it?
-4. From the [out-of-MVP list](../../roadmap/roadmap-mvp.md#outside-the-mvp-reference) (credential provider, S3, nuget.org proxy, npm…), what did you miss first?
-
-The answer to question 4 updates the evolution order in the roadmap.
+4. Which missing capability most affected your daily work?

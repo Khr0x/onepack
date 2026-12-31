@@ -1,0 +1,19 @@
+[package]
+name = "onepack-pypi"
+description = "Private Python distribution adapter and simple index."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+onepack-core.workspace = true
+onepack-archive.workspace = true
+pep440_rs = "0.7.3"
+serde_json = "1.0.151"
+zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

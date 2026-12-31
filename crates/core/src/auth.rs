@@ -137,18 +137,29 @@ impl Access {
 }
 
 /// Publish pattern: exact id or prefix ending in `*` (`Hemia.Payments.*`).
-/// Case-insensitive, like NuGet ids. It is a registry policy, not a protocol one.
+/// Protocol-specific validation and normalization happen before constructing the pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishPattern(String);
 
 impl PublishPattern {
     pub fn parse(input: &str) -> Result<Self, InvalidName> {
         let body = input.strip_suffix('*').unwrap_or(input);
+        // Scoped names have one separator. Never interpret a slash as a wildcard.
+        let valid_part = |s: &str| {
+            s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        };
         let valid = !input.is_empty()
-            && input.len() <= 101
-            && body
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            && body.len() <= 214
+            && match body.strip_prefix('@') {
+                Some(scoped) => scoped.split_once('/').is_some_and(|(scope, name)| {
+                    !scope.is_empty()
+                        && valid_part(scope)
+                        && valid_part(name)
+                        && (!name.is_empty() || input.ends_with('*'))
+                }),
+                None => valid_part(body),
+            };
         if valid {
             Ok(Self(input.to_lowercase()))
         } else {

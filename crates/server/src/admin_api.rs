@@ -16,7 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use onepack_api_client as api;
 use onepack_core::{
-    Access, AuthContext, Feed, FeedName, FeedQuota, PrincipalKind, PrincipalName, PublishPattern,
+    Access, AuthContext, Feed, FeedFormat, FeedName, FeedQuota, PrincipalKind, PrincipalName,
     PublishedVersion, Role,
 };
 use onepack_nuget::v3::sort_versions;
@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::AppState;
-use crate::auth::Surface;
+use crate::auth::{Surface, resolve_feed};
 use crate::nuget_api::{ApiError, authorized_feed, id_key, set_listed, version_key};
 
 /// Administrative API error: the same `ApiError`, as JSON.
@@ -211,6 +211,7 @@ pub async fn whoami(
 fn feed_dto(feed: &Feed, d: FeedDetails) -> api::Feed {
     api::Feed {
         name: feed.name.as_str().to_owned(),
+        format: feed.format.as_str().to_owned(),
         created_at: d.created_at,
         versions: d.usage.versions,
         storage_bytes: d.usage.storage_bytes,
@@ -251,14 +252,28 @@ pub async fn create_feed(
 ) -> AdminResult<Response> {
     require_admin(&state, &auth, "feed.create").await?;
     let req: api::CreateFeed = parse_body(&body)?;
+    let format: FeedFormat = req
+        .format
+        .parse()
+        .map_err(|e: &str| invalid("INVALID_FEED_FORMAT", e))?;
     let name = FeedName::parse(&req.name).map_err(|e| invalid("INVALID_NAME", e.to_string()))?;
-    if state.store.feed(name.as_str()).await?.is_some() {
-        return Err(conflict(
-            "FEED_EXISTS",
-            format!("feed {} already exists", name.as_str()),
-        ));
-    }
-    let feed = state.store.create_feed(&name, &auth.actor()).await?;
+    let feed = match state
+        .store
+        .create_feed_with_format(&name, format, &auth.actor())
+        .await
+    {
+        // A concurrent request may have claimed the globally unique name.
+        Err(StoreError::Database(e))
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) =>
+        {
+            return Err(conflict(
+                "FEED_EXISTS",
+                format!("feed {name} already exists"),
+            ));
+        }
+        result => result?,
+    };
     let details = state.store.feed_details(&feed).await?;
     Ok(json(StatusCode::CREATED, &feed_dto(&feed, details)))
 }
@@ -268,7 +283,7 @@ pub async fn get_feed(
     Extension(auth): Extension<Arc<AuthContext>>,
     Path(feed_name): Path<String>,
 ) -> AdminResult<Response> {
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
+    let feed = resolve_feed(&state, &auth, &feed_name, Access::Read, None).await?;
     let details = state.store.feed_details(&feed).await?;
     ok(&feed_dto(&feed, details))
 }
@@ -281,8 +296,17 @@ pub async fn configure_feed(
     body: Bytes,
 ) -> AdminResult<Response> {
     require_admin(&state, &auth, "feed.quota").await?;
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
-    let req: api::ConfigureFeed = parse_body(&body)?;
+    let feed = resolve_feed(&state, &auth, &feed_name, Access::Read, None).await?;
+    // Reject even a null or unchanged format before replacing the quotas.
+    let value: serde_json::Value = parse_body(&body)?;
+    if value.get("format").is_some() {
+        return Err(conflict(
+            "FEED_FORMAT_IMMUTABLE",
+            "a feed's format cannot change",
+        ));
+    }
+    let req: api::ConfigureFeed = serde_json::from_value(value)
+        .map_err(|e| invalid("INVALID_REQUEST", format!("invalid quota: {e}")))?;
     let quota = FeedQuota {
         max_storage_bytes: req.max_storage_bytes,
         max_versions: req.max_versions,
@@ -514,7 +538,11 @@ pub async fn list_grants(
         None => None,
     };
     let feed_id = match params.get("feed") {
-        Some(name) => Some(authorized_feed(&state, &auth, name, Access::Read).await?.id),
+        Some(name) => Some(
+            resolve_feed(&state, &auth, name, Access::Read, None)
+                .await?
+                .id,
+        ),
         None => None,
     };
     let items: Vec<api::Grant> = state
@@ -541,7 +569,7 @@ pub async fn set_grant(
     body: Bytes,
 ) -> AdminResult<Response> {
     require_admin(&state, &auth, "grant.set").await?;
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
+    let feed = resolve_feed(&state, &auth, &feed_name, Access::Read, None).await?;
     let principal = find_principal(&state, &principal_name).await?;
     let req: api::SetGrant = parse_body(&body)?;
     let role = Role::parse(&req.role).ok_or_else(|| {
@@ -553,7 +581,7 @@ pub async fn set_grant(
     let patterns = req
         .publish_patterns
         .iter()
-        .map(|p| PublishPattern::parse(p))
+        .map(|p| crate::formats::publish_pattern(feed.format, p))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| invalid("INVALID_REQUEST", e.to_string()))?;
     state
@@ -574,7 +602,7 @@ pub async fn remove_grant(
     Path((feed_name, principal_name)): Path<(String, String)>,
 ) -> AdminResult<Response> {
     require_admin(&state, &auth, "grant.remove").await?;
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
+    let feed = resolve_feed(&state, &auth, &feed_name, Access::Read, None).await?;
     let principal = find_principal(&state, &principal_name).await?;
     if !state
         .store
@@ -632,13 +660,31 @@ async fn visible_reason(
     }
 }
 
+async fn package_feed(state: &AppState, auth: &AuthContext, name: &str) -> AdminResult<Feed> {
+    let feed = resolve_feed(state, auth, name, Access::Read, None).await?;
+    if feed.format == FeedFormat::Npm {
+        return Err(
+            ApiError::Coded(StatusCode::NOT_FOUND, "FEED_NOT_FOUND", "not found".into()).into(),
+        );
+    }
+    Ok(feed)
+}
+
+fn sort_package_versions(feed: &Feed, versions: &mut [PublishedVersion]) {
+    if feed.format == FeedFormat::PyPi {
+        onepack_pypi::sort_versions(versions)
+    } else {
+        sort_versions(versions)
+    }
+}
+
 pub async fn list_packages(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<Arc<AuthContext>>,
     Path(feed_name): Path<String>,
     Query(params): Params,
 ) -> AdminResult<Response> {
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
+    let feed = package_feed(&state, &auth, &feed_name).await?;
     let limit = page_size(&params)?;
     let after = decode_cursor(&params)?;
     // One extra item indicates whether there is another page.
@@ -651,7 +697,7 @@ pub async fn list_packages(
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut versions = state.store.versions(&feed, &row.package_key).await?;
-        sort_versions(&mut versions);
+        sort_package_versions(&feed, &mut versions);
         items.push(api::PackageSummary {
             id: row.package_id.clone(),
             versions: versions.len() as u64,
@@ -675,12 +721,17 @@ pub async fn package_versions(
     Extension(auth): Extension<Arc<AuthContext>>,
     Path((feed_name, id)): Path<(String, String)>,
 ) -> AdminResult<Response> {
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
-    let mut versions = state.store.versions(&feed, &id_key(&id)?).await?;
+    let feed = package_feed(&state, &auth, &feed_name).await?;
+    let key = if feed.format == FeedFormat::PyPi {
+        onepack_pypi::package_key(&id).ok_or(ApiError::NotFound)?
+    } else {
+        id_key(&id)?
+    };
+    let mut versions = state.store.versions(&feed, &key).await?;
     if versions.is_empty() {
         return Err(ApiError::NotFound.into());
     }
-    sort_versions(&mut versions);
+    sort_package_versions(&feed, &mut versions);
     let mut items = Vec::with_capacity(versions.len());
     for v in &versions {
         let reason = visible_reason(&state, &auth, &feed, v).await?;
@@ -694,14 +745,30 @@ pub async fn package_version(
     Extension(auth): Extension<Arc<AuthContext>>,
     Path((feed_name, id, version)): Path<(String, String, String)>,
 ) -> AdminResult<Response> {
-    let feed = authorized_feed(&state, &auth, &feed_name, Access::Read).await?;
+    let feed = package_feed(&state, &auth, &feed_name).await?;
+    let (key, version) = availability_keys(&feed, &id, &version)?;
     let v = state
         .store
-        .version(&feed, &id_key(&id)?, &version_key(&version)?)
+        .version(&feed, &key, &version)
         .await?
         .ok_or(ApiError::NotFound)?;
     let reason = visible_reason(&state, &auth, &feed, &v).await?;
     ok(&version_dto(&feed, &v, reason))
+}
+
+fn availability_keys(feed: &Feed, id: &str, version: &str) -> AdminResult<(String, String)> {
+    match feed.format {
+        FeedFormat::NuGet => Ok((id_key(id)?, version_key(version)?)),
+        FeedFormat::PyPi => Ok((
+            onepack_pypi::package_key(id).ok_or(ApiError::NotFound)?,
+            onepack_pypi::version_key(version).ok_or(ApiError::NotFound)?,
+        )),
+        FeedFormat::Npm if onepack_npm::valid_name(id) => Ok((
+            id.to_owned(),
+            onepack_npm::version_key(version).ok_or(ApiError::NotFound)?,
+        )),
+        _ => Err(ApiError::NotFound.into()),
+    }
 }
 
 async fn version_state(
@@ -711,9 +778,10 @@ async fn version_state(
     version: &str,
     changed: bool,
 ) -> AdminResult<Response> {
+    let (id_k, version_k) = availability_keys(feed, id, version)?;
     let v = state
         .store
-        .version(feed, &id_key(id)?, &version_key(version)?)
+        .version(feed, &id_k, &version_k)
         .await?
         .ok_or(ApiError::NotFound)?;
     ok(&api::VersionState {
@@ -789,8 +857,8 @@ async fn set_blocked(
     blocked: bool,
     body: &[u8],
 ) -> AdminResult<Response> {
-    let feed = authorized_feed(state, auth, feed_name, Access::Maintain).await?;
-    let (id_k, version_k) = (id_key(id)?, version_key(version)?);
+    let feed = resolve_feed(state, auth, feed_name, Access::Maintain, None).await?;
+    let (id_k, version_k) = availability_keys(&feed, id, version)?;
     let reason = serde_json::from_slice::<api::Reason>(body)
         .ok()
         .map(|r| r.reason.trim().to_owned())
@@ -839,7 +907,11 @@ pub async fn list_audit(
         .transpose()
         .map_err(|_| invalid("INVALID_CURSOR", "invalid cursor"))?;
     let feed_id = match params.get("feed") {
-        Some(name) => Some(authorized_feed(&state, &auth, name, Access::Read).await?.id),
+        Some(name) => Some(
+            resolve_feed(&state, &auth, name, Access::Read, None)
+                .await?
+                .id,
+        ),
         None => None,
     };
     let mut rows = state

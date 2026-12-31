@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
   pull_request:
   workflow_dispatch:
 
@@ -44,6 +44,76 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  pypi-conformance:
+    name: Python 3.14.6 with pip ${{ matrix.pip }} and Twine ${{ matrix.twine }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pip: "24.3.1", twine: "6.2.0" }
+          - { pip: "25.3", twine: "6.2.0" }
+          - { pip: "26.3.1", twine: "7.0.0" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14.6"
+      - uses: Swatinem/rust-cache@v2
+      - name: Pin Python clients and fixture build tools
+        run: |
+          python -m venv "$RUNNER_TEMP/pypi"
+          "$RUNNER_TEMP/pypi/bin/python" -m pip install "pip==${{ matrix.pip }}" "twine==${{ matrix.twine }}" build==1.6.1 setuptools==84.2.1 wheel==0.48.0
+          echo "$RUNNER_TEMP/pypi/bin" >> "$GITHUB_PATH"
+      - run: ./scripts/e2e-pypi.sh
+
+      - name: Record successful client cell
+        shell: bash
+        run: git rev-parse HEAD > passed.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cell-python-${{ matrix.pip }}-${{ matrix.twine }}
+          path: passed.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  npm-conformance:
+    name: Node ${{ matrix.node }} with npm ${{ matrix.npm }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "22.14.0", npm: "10.9.2" }
+          - { node: "24.16.0", npm: "11.15.0" }
+          - { node: "26.15.1", npm: "11.21.3" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Pin npm client
+        run: |
+          if [ "$(npm --version)" != "${{ matrix.npm }}" ]; then
+            npm install -g --ignore-scripts --no-audit --no-fund npm@${{ matrix.npm }}
+          fi
+          test "$(npm --version)" = "${{ matrix.npm }}"
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/e2e-npm.sh
+
+      - name: Record successful client cell
+        shell: bash
+        run: git rev-parse HEAD > passed.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cell-node-${{ matrix.node }}-${{ matrix.npm }}
+          path: passed.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   dotnet-conformance:
     name: .NET ${{ matrix.sdk }} on ${{ matrix.os }}${{ matrix.tls && ' (TLS proxy)' || '' }}
     runs-on: ${{ matrix.os }}
@@ -83,6 +153,17 @@ jobs:
         if: runner.os == 'macOS'
         run: ./scripts/e2e-keychain-macos.sh
 
+      - name: Record successful client cell
+        shell: bash
+        run: git rev-parse HEAD > passed.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cell-dotnet-${{ matrix.os }}-${{ matrix.sdk }}${{ matrix.tls && '-tls' || '' }}
+          path: passed.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   cli-linux:
     # The other end-to-end tests run the CLI without a keychain and over plain HTTP.
     name: onepack CLI on Linux (system keychain, headless, TLS)
@@ -113,6 +194,17 @@ jobs:
       - name: Native Windows Credential Manager (login, use, logout)
         shell: pwsh
         run: ./scripts/e2e-keychain-windows.ps1
+
+      - name: Record successful client cell
+        shell: bash
+        run: git rev-parse HEAD > passed.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cell-windows-2025-nuget-dotnet8
+          path: passed.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   recovery-backup:
     name: Recovery (1/2) backup on Linux
@@ -169,17 +261,84 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')
           ./scripts/changelog-notes.sh "$version" >/dev/null
 
-  benchmark:
-    # Reports only (no thresholds enforced) and noisy on shared runners: main and manual runs only.
-    if: github.event_name != 'pull_request'
-    name: Benchmark (container, 2 vCPU / 1 GiB)
+  mixed-recovery:
+    name: Mixed migration, isolation, crash and recovery
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.301"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24.16.0"
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14.6"
       - uses: Swatinem/rust-cache@v2
-      - name: Benchmark
-        run: python3 scripts/bench.py --docker --out bench-results.json
+      - name: Pin mixed-registry clients
+        run: |
+          npm install -g --ignore-scripts --no-audit --no-fund npm@11.15.0
+          python -m venv "$RUNNER_TEMP/mixed"
+          "$RUNNER_TEMP/mixed/bin/python" -m pip install pip==26.3.1 twine==7.0.0 requests==2.34.2 build==1.6.1 setuptools==84.2.1 wheel==0.48.0
+          echo "$RUNNER_TEMP/mixed/bin" >> "$GITHUB_PATH"
+      - run: ./scripts/e2e-mixed-recovery.sh
+
+  benchmark:
+    name: Mixed private dependencies and benchmark (2 vCPU / 1 GiB)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.301"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24.16.0"
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14.6"
+      - uses: Swatinem/rust-cache@v2
+      - name: Pin mixed-registry clients
+        run: |
+          npm install -g --ignore-scripts --no-audit --no-fund npm@11.15.0
+          python -m venv "$RUNNER_TEMP/mixed"
+          "$RUNNER_TEMP/mixed/bin/python" -m pip install pip==26.3.1 twine==7.0.0 requests==2.34.2 build==1.6.1 setuptools==84.2.1 wheel==0.48.0
+          echo "$RUNNER_TEMP/mixed/bin" >> "$GITHUB_PATH"
+      - name: Benchmark all three formats on one release server
+        run: |
+          python3 scripts/bench.py --docker --mixed --out bench-results.json
+          cat bench-results.json
       - uses: actions/upload-artifact@v7
         with:
           name: bench-results
           path: bench-results.json
+          if-no-files-found: error
+          overwrite: true
+
+  acceptance:
+    name: NuGet, npm and PyPI acceptance
+    if: always()
+    needs: [rust, deny, dotnet-conformance, windows-conformance, npm-conformance, pypi-conformance,
+            cli-linux, recovery-backup, recovery-restore, operations, mixed-recovery, benchmark]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all jobs, including recovery and resource measurements
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: python3 -c 'import json, os, sys; sys.exit(json.loads(os.environ["RESULTS"]) != ["success"] * 12)'
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cell-*
+          path: evidence
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-results
+          path: evidence
+      - name: Check every required cell and the benchmark for this commit
+        run: python3 scripts/check-acceptance.py evidence "$GITHUB_SHA"

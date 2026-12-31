@@ -6,6 +6,7 @@
 //! | Surface | Mechanism |
 //! |---|---|
 //! | `/api/...` (administration) | `Authorization: Bearer <token>` |
+//! | npm and reserved PyPI paths | Bearer for npm, Basic for PyPI |
 //! | NuGet (read and publish) | `X-NuGet-ApiKey: <token>` or `Authorization: Basic` with the token as password |
 //!
 //! Per-feed authorization is decided by `AuthContext` in each handler.
@@ -20,6 +21,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use onepack_core::{Access, AuthContext, Denial, Feed, FeedFormat};
 use onepack_storage::AuthOutcome;
 
 use crate::AppState;
@@ -32,16 +34,59 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(300);
 pub enum Surface {
     Admin,
     NuGet,
+    Npm,
+    PyPi,
 }
 
 impl Surface {
     pub fn of(path: &str) -> Self {
-        if path == "/api" || path.starts_with("/api/") {
-            Self::Admin
-        } else {
-            Self::NuGet
+        match path.strip_prefix('/').and_then(|p| p.split('/').next()) {
+            Some("api") => Self::Admin,
+            Some("npm") => Self::Npm,
+            Some("pypi") => Self::PyPi,
+            _ => Self::NuGet,
         }
     }
+}
+
+/// A wrong protocol, a missing feed and a hidden feed all produce the same 404.
+/// Pass `None` only for administration independent of package semantics.
+pub(crate) async fn resolve_feed(
+    state: &AppState,
+    auth: &AuthContext,
+    name: &str,
+    access: Access,
+    expected: Option<FeedFormat>,
+) -> Result<Feed, ApiError> {
+    let missing = || ApiError::Coded(StatusCode::NOT_FOUND, "FEED_NOT_FOUND", "not found".into());
+    let feed = state
+        .store
+        .feed(name)
+        .await?
+        .filter(|feed| expected.is_none_or(|format| feed.format == format))
+        .ok_or_else(missing)?;
+    if let Err(denial) = auth.check_feed(feed.id, access) {
+        if access != Access::Read {
+            let action = format!("feed.{}", access.scope());
+            let visible = denial != Denial::NotFound;
+            state
+                .store
+                .record_denied(
+                    &action,
+                    &auth.actor(),
+                    visible.then_some(&feed),
+                    None,
+                    denial.code(),
+                )
+                .await;
+        }
+        return Err(if denial == Denial::NotFound {
+            missing()
+        } else {
+            ApiError::Forbidden(denial)
+        });
+    }
+    Ok(feed)
 }
 
 /// Remembers when each token's use was last recorded.
@@ -67,11 +112,13 @@ fn credential(surface: Surface, headers: &HeaderMap) -> Option<String> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     match surface {
-        Surface::Admin => authorization
+        Surface::Admin | Surface::Npm => authorization
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|t| t.trim().to_owned()),
-        Surface::NuGet => {
-            if let Some(key) = headers.get("X-NuGet-ApiKey").and_then(|v| v.to_str().ok()) {
+        Surface::NuGet | Surface::PyPi => {
+            if surface == Surface::NuGet
+                && let Some(key) = headers.get("X-NuGet-ApiKey").and_then(|v| v.to_str().ok())
+            {
                 return Some(key.trim().to_owned());
             }
             let encoded = authorization?.strip_prefix("Basic ")?;

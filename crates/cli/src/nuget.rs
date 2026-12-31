@@ -4,10 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use onepack_api_client::WhoAmI;
+use onepack_api_client::client::{Client, ClientError};
+use onepack_api_client::{Feed, WhoAmI};
 use serde::Serialize;
 
-use crate::app::{App, DEFAULT_TIMEOUT, Target};
+use crate::app::{App, DEFAULT_TIMEOUT, Target, seg};
 use crate::error::{CliError, CliResult, exit};
 use crate::nuget_config::{Document, diff, source_key};
 use crate::{ExecArgs, NugetCommand};
@@ -157,10 +158,8 @@ pub fn credential_var(source: &str) -> String {
 /// access to the feed, NuGet only says it cannot load the service index (NU1301).
 /// If the server does not respond, it warns and continues: the command may rely on the cache.
 fn check_access(app: &App, target: &Target, token: &str, feeds: &[String]) -> CliResult<()> {
-    let me: WhoAmI = match app
-        .client_for(target, Some(token.to_owned()), DEFAULT_TIMEOUT)?
-        .get("/whoami")
-    {
+    let client = app.client_for(target, Some(token.to_owned()), DEFAULT_TIMEOUT)?;
+    let me: WhoAmI = match client.get("/whoami") {
         Ok(me) => me,
         Err(e) => {
             let e = CliError::from(e);
@@ -177,11 +176,8 @@ fn check_access(app: &App, target: &Target, token: &str, feeds: &[String]) -> Cl
             return Ok(());
         }
     };
-    if me.administrator {
-        return Ok(());
-    }
     for feed in feeds {
-        if !me.grants.iter().any(|g| &g.feed == feed) {
+        if !me.administrator && !me.grants.iter().any(|g| &g.feed == feed) {
             return Err(CliError::new(
                 exit::FORBIDDEN,
                 "AUTH_SCOPE_MISSING",
@@ -192,8 +188,37 @@ fn check_access(app: &App, target: &Target, token: &str, feeds: &[String]) -> Cl
                 me.principal
             )));
         }
+        // Preserve offline restores and administrators' preconfigured sources.
+        match client.get::<Feed>(&format!("/feeds/{}", seg(feed))) {
+            Ok(details) => check_format(&details)?,
+            Err(ClientError::Transport { .. }) => app
+                .out
+                .note("warning: could not check the feed format; running anyway"),
+            Err(e) if me.administrator && e.status() == Some(404) => (),
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
+}
+
+fn check_format(feed: &Feed) -> CliResult<()> {
+    if feed.format != "nuget" {
+        return Err(CliError::new(
+            exit::USAGE,
+            "FEED_FORMAT_MISMATCH",
+            format!(
+                "feed {} uses {}, this command requires nuget",
+                feed.name, feed.format
+            ),
+        )
+        .with_action("select a NuGet feed with `onepack feed list`"));
+    }
+    Ok(())
+}
+
+pub fn check_push_feed(client: &Client, feed: &str) -> CliResult<()> {
+    let details = client.get(&format!("/feeds/{}", seg(feed)))?;
+    check_format(&details)
 }
 
 pub fn exec(app: &App, args: ExecArgs) -> CliResult<i32> {

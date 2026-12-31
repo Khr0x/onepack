@@ -9,6 +9,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+onepack-core.workspace = true
+tempfile = "3.27.0"
+url = "2.5.9"
 onepack-api-client = { workspace = true, features = ["client"] }
 onepack-nuget.workspace = true
 clap = { version = "4.6.7", features = ["derive", "env"] }
@@ -37,10 +40,8 @@ name = "onepack"
 path = "src/main.rs"
 
 [dev-dependencies]
-onepack-core.workspace = true
 onepack-server.workspace = true
 onepack-storage.workspace = true
 axum = "0.8.9"
-tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net"] }
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }

@@ -1,7 +1,7 @@
 # Version upgrade
 
-> Phase 7 ([ADR-020](../../roadmap/adr-mvp.md#adr-020)). Forward-only migrations.
-> Last updated: 2026-10-04
+> Phase 7 ([ADR-020](../adr/README.md#adr-020)). Forward-only migrations.
+> Last updated: 2026-12-31
 
 1. Full **backup** ([backup](backup-restore.md)):
 
@@ -28,7 +28,10 @@
 
    `migrate` first saves a copy of the database in `/var/lib/onepack/backups/`. A server with pending migrations does not start: it indicates that `migrate` must be run.
 
-5. **Verify**: `onepackd check --quick` and a `dotnet restore` of a real project.
+5. **Verify** with `onepackd check --data-dir /var/lib/onepack` and clean
+   restores for each enabled format. Check the feed type, permissions,
+   quotas and package hashes. The [mixed registry drill](recovery-test.md#mixed-registry-drill)
+   exercises the schema 5 to 7 upgrade through backup and restore.
 
 ## Rolling back
 

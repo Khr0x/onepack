@@ -523,3 +523,151 @@ async fn packages_listing_and_state_changes() {
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn typed_feeds_are_immutable_private_and_independent_of_adapters() {
+    let env = env().await;
+    let admin = &env.admin;
+    let caps: api::Capabilities =
+        serde_json::from_value(env.get("/api/v1/capabilities", admin).await.json).unwrap();
+    assert!(caps.supports("formats"));
+    assert!(caps.serves("nuget"));
+    assert!(caps.serves("npm") && caps.serves("pypi"));
+    assert_eq!(
+        env.get("/api/v1/feeds/internal", admin).await.json["format"],
+        "nuget"
+    );
+    for format in ["nuget", "npm", "pypi"] {
+        let body = json!({"name":format,"format":format});
+        let path = format!("/api/v1/feeds/{format}");
+        assert_eq!(
+            env.post("/api/v1/feeds", &env.reader, body.clone())
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let created = env.post("/api/v1/feeds", admin, body).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+        assert_eq!(created.json["format"], format);
+        assert_eq!(
+            env.get(&path, &env.reader).await.status,
+            StatusCode::NOT_FOUND
+        );
+        let updated = env
+            .call(Method::PATCH, &path, admin, Some(json!({"max_versions":7})))
+            .await;
+        assert_eq!(updated.json["format"], format);
+        for replacement in [json!(format), json!("another"), Value::Null] {
+            let denied = env
+                .call(
+                    Method::PATCH,
+                    &path,
+                    admin,
+                    Some(json!({"format":replacement, "max_versions":1})),
+                )
+                .await;
+            assert_eq!(denied.status, StatusCode::CONFLICT);
+            assert_eq!(denied.json["error"]["code"], "FEED_FORMAT_IMMUTABLE");
+        }
+        let feed = env.get(&path, admin).await;
+        assert_eq!(feed.json["max_versions"], 7);
+        assert_eq!(feed.json["format"], format);
+        let events = env
+            .get(
+                &format!("/api/v1/audit?feed={format}&action=feed.create"),
+                admin,
+            )
+            .await;
+        assert_eq!(events.json["items"][0]["detail"]["format"], format);
+        if format == "npm" {
+            let packages = env.get(&format!("{path}/packages"), admin).await;
+            assert_eq!(packages.status, StatusCode::NOT_FOUND);
+            assert_eq!(packages.json["error"]["code"], "FEED_NOT_FOUND");
+        }
+    }
+    let bad = env
+        .post(
+            "/api/v1/feeds",
+            admin,
+            json!({"name":"unused","format":"cargo"}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.json["error"]["code"], "INVALID_FEED_FORMAT");
+    let duplicate = env
+        .post(
+            "/api/v1/feeds",
+            admin,
+            json!({"name":"npm","format":"nuget"}),
+        )
+        .await;
+    assert_eq!(duplicate.json["error"]["code"], "FEED_EXISTS");
+    let (visible, _) = env.all_pages("/api/v1/feeds?limit=1", &env.reader).await;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["name"], "internal");
+    let (all, _) = env.all_pages("/api/v1/feeds?limit=2", admin).await;
+    assert_eq!(all.len(), 4);
+    assert!(
+        all.iter()
+            .all(|f| f["name"] == "internal" || f["format"] == f["name"])
+    );
+}
+
+#[tokio::test]
+async fn grants_round_trip_with_format_specific_patterns() {
+    let env = env().await;
+    for (name, raw, expected) in [
+        ("npm", "@acme/*", "@acme/*"),
+        ("pypi", "Hemia._Core", "hemia-core"),
+    ] {
+        let create = env
+            .post(
+                "/api/v1/feeds",
+                &env.admin,
+                json!({"name":name,"format":name}),
+            )
+            .await;
+        assert_eq!(create.status, StatusCode::CREATED);
+        let path = format!("/api/v1/feeds/{name}/grants/reader");
+        let grant = env
+            .call(
+                Method::PUT,
+                &path,
+                &env.admin,
+                Some(json!({"role":"publisher","publish_patterns":[raw]})),
+            )
+            .await;
+        assert_eq!(grant.json["publish_patterns"], json!([expected]));
+        let me = env.get("/api/v1/whoami", &env.reader).await;
+        assert!(
+            me.json["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["feed"] == name && g["publish_patterns"] == json!([expected]))
+        );
+        let feed = env.get(&format!("/api/v1/feeds/{name}"), &env.reader).await;
+        assert_eq!(feed.json["format"], name);
+        assert_eq!(
+            env.call(Method::DELETE, &path, &env.admin, None)
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            env.get(&format!("/api/v1/feeds/{name}"), &env.reader)
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let invalid = env
+        .call(
+            Method::PUT,
+            "/api/v1/feeds/internal/grants/reader",
+            &env.admin,
+            Some(json!({"role":"publisher","publish_patterns":["@acme/*"]})),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+}

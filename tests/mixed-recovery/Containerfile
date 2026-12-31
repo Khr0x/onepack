@@ -1,0 +1,10 @@
+FROM rust:1.96.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY migrations migrations
+COPY tests/security tests/security
+RUN cargo build -j 4 --locked -p onepack-server && strip target/debug/onepackd
+FROM debian:bookworm-slim
+COPY --from=build /src/target/debug/onepackd /usr/local/bin/
+USER 65532:65532

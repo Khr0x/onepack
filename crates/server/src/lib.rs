@@ -2,9 +2,12 @@
 
 pub mod admin_api;
 pub mod auth;
+pub mod formats;
 pub mod limits;
+mod npm_api;
 pub mod nuget_api;
 pub mod ops;
+mod pypi_api;
 pub mod request_id;
 pub mod search_cache;
 
@@ -15,7 +18,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{get, post, put};
+use axum::routing::{any, get, post, put};
 use onepack_nuget::InspectionLimits;
 use onepack_storage::Store;
 use tokio::sync::Semaphore;
@@ -30,7 +33,7 @@ pub struct AppState {
     pub limits: Limits,
     pub touched: auth::TouchTracker,
     pub uploads: Arc<Semaphore>,
-    pub inspections: Semaphore,
+    pub inspections: Arc<Semaphore>,
     pub principal_limiter: limits::RateLimiter<i64>,
     pub ip_limiter: limits::RateLimiter<IpAddr>,
     pub search: search_cache::SearchCache,
@@ -49,7 +52,7 @@ pub fn app_with_ops(store: Arc<Store>, public_url: &str, limits: Limits) -> (Rou
         store,
         touched: auth::TouchTracker::default(),
         uploads: Arc::new(Semaphore::new(limits.max_concurrent_uploads.max(1))),
-        inspections: Semaphore::new(limits.max_concurrent_inspections.max(1)),
+        inspections: Arc::new(Semaphore::new(limits.max_concurrent_inspections.max(1))),
         principal_limiter: limits::RateLimiter::new(limits.principal_rate),
         ip_limiter: limits::RateLimiter::new(limits.ip_rate),
         search: search_cache::SearchCache::default(),
@@ -57,6 +60,13 @@ pub fn app_with_ops(store: Arc<Store>, public_url: &str, limits: Limits) -> (Rou
     });
 
     let router = Router::new()
+        .route("/npm/{*path}", any(npm_api::handle))
+        .route(
+            "/pypi/{*path}",
+            any(pypi_api::handle).layer(DefaultBodyLimit::max(
+                (max_package_bytes as usize).saturating_add(2 << 20),
+            )),
+        )
         .route("/nuget/{feed}/v3/index.json", get(nuget_api::service_index))
         .route(
             "/nuget/{feed}/v3/flat/{id}/index.json",
@@ -227,7 +237,10 @@ pub async fn backfill_metadata(
     limits: &InspectionLimits,
 ) -> Result<usize, onepack_storage::StoreError> {
     let mut filled = 0;
-    for missing in store.versions_missing_metadata().await? {
+    for missing in store
+        .versions_missing_metadata(onepack_core::FeedFormat::NuGet)
+        .await?
+    {
         let blob = store
             .blobs()
             .open_blob(&missing.blob_sha256)

@@ -40,6 +40,7 @@
   },
   "feed configure": {
     "created_at": "string",
+    "format": "string",
     "max_storage_bytes": "null",
     "max_versions": "number",
     "name": "string",
@@ -48,6 +49,7 @@
   },
   "feed create": {
     "created_at": "string",
+    "format": "string",
     "max_storage_bytes": "null",
     "max_versions": "null",
     "name": "string",
@@ -57,6 +59,7 @@
   "feed list": [
     {
       "created_at": "string",
+      "format": "string",
       "max_storage_bytes": "null",
       "max_versions": "null",
       "name": "string",
@@ -66,6 +69,7 @@
   ],
   "feed show": {
     "created_at": "string",
+    "format": "string",
     "max_storage_bytes": "null",
     "max_versions": "null",
     "name": "string",
@@ -86,6 +90,17 @@
       "role": "string"
     }
   ],
+  "npm init": {
+    "additions": [
+      "string"
+    ],
+    "changed": "bool",
+    "created": "bool",
+    "path": "string",
+    "registry": "string",
+    "token_env": "string",
+    "written": "bool"
+  },
   "nuget init": {
     "changed": "bool",
     "created": "bool",
@@ -166,6 +181,16 @@
       "name": "string"
     }
   ],
+  "python init": {
+    "additions": [
+      "string"
+    ],
+    "changed": "bool",
+    "directory": "string",
+    "index_url": "string",
+    "repository_url": "string",
+    "written": "bool"
+  },
   "token create": {
     "expires_at": "string",
     "id": "string",

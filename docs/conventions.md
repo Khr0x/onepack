@@ -7,7 +7,7 @@
 | `onepackd` | `onepack-server` | Registry server. |
 | `onepack` | `onepack-cli` | Administrative CLI. |
 
-Libraries: `onepack-core`, `onepack-nuget`, `onepack-storage`, `onepack-api-client`. The allowed dependencies between them are in [ADR-003](../roadmap/adr-mvp.md#adr-003) and are checked by `scripts/check-crate-deps.sh` in CI.
+Libraries: `onepack-core`, `onepack-nuget`, `onepack-storage`, `onepack-api-client`. The allowed dependencies between them are in [ADR-003](adr/README.md#adr-003) and are checked by `scripts/check-crate-deps.sh` in CI.
 
 ## Toolchain
 
@@ -74,16 +74,16 @@ Secrets never appear in messages, logs or diagnostic output.
 
 ## CLI exit codes
 
-The table is fixed since Phase 6 closed; changing it requires a major CLI version ([ADR-015](../roadmap/adr-mvp.md#adr-015)). The full table, with codes 0 to 10, is in [docs/cli.md](cli.md#exit-codes).
+The table is fixed since Phase 6 closed; changing it requires a major CLI version ([ADR-015](adr/README.md#adr-015)). The full table, with codes 0 to 10, is in [docs/cli.md](cli.md#exit-codes).
 
 ## Commits and branches
 
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `feat(nuget): …`, `fix(storage): …`, `docs(adr): …`, `ci: …`, `chore: …`.
-- Scope = the crate's short name (`core`, `nuget`, `storage`, `api-client`, `server`, `cli`) or an area (`adr`, `roadmap`, `ci`).
-- Branches: `feature/phase-N-<short-description>` for roadmap work and `fix/<description>` for fixes.
+- Scope = the crate's short name (`core`, `nuget`, `storage`, `api-client`, `server`, `cli`) or an area (`adr`, `ci`).
+- Branches: `feature/phase-N-<short-description>` for features and `fix/<description>` for fixes.
 - Every PR goes through green CI before it is merged into `main`.
 
 ## Decisions
 
-- Architecture decisions go in [roadmap/adr-mvp.md](../roadmap/adr-mvp.md). Their life cycle is described in that document.
+- Architecture decisions go in [the architecture decision records](adr/README.md). Their life cycle is described in that document.
 - A PR that contradicts an `Accepted` ADR must include the ADR that replaces it.

@@ -26,6 +26,8 @@ async fn stage(store: &Store, content: &[u8]) -> StagedBlob {
 
 fn version(id: &str, v: &str) -> NewVersion {
     NewVersion {
+        filename: format!("{id}.{v}.nupkg").to_ascii_lowercase(),
+        file_kind: "package".into(),
         package_id: id.into(),
         package_key: id.to_lowercase(),
         version: v.into(),
@@ -53,7 +55,7 @@ async fn open_requires_migrated_data_dir() {
     ));
 
     let report = migrate(dir.path()).await.unwrap();
-    assert_eq!(report.applied, 5);
+    assert_eq!(report.applied, 7);
     assert_eq!(report.backup, None, "a new database needs no backup");
     assert_eq!(
         migrate(dir.path()).await.unwrap().applied,
@@ -425,13 +427,118 @@ async fn missing_metadata_can_be_backfilled_once() {
         .unwrap();
     pool.close().await;
 
-    let missing = store.versions_missing_metadata().await.unwrap();
+    let missing = store
+        .versions_missing_metadata(onepack_core::FeedFormat::NuGet)
+        .await
+        .unwrap();
     assert_eq!(missing.len(), 1);
     store
         .set_metadata(missing[0].version_id, r#"{"title":"A"}"#, "a")
         .await
         .unwrap();
-    assert!(store.versions_missing_metadata().await.unwrap().is_empty());
+    assert!(
+        store
+            .versions_missing_metadata(onepack_core::FeedFormat::NuGet)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let v = store.version(&feed, "a", "1.0.0").await.unwrap().unwrap();
     assert_eq!(v.metadata.as_deref(), Some(r#"{"title":"A"}"#));
+}
+
+#[tokio::test]
+async fn typed_feeds_preserve_adapter_keys_without_nuget_normalization() {
+    use onepack_core::FeedFormat;
+    let (store, _dir) = store().await;
+    for (format, id, key, ver, kind, filename) in [
+        (
+            FeedFormat::Npm,
+            "@acme/widget",
+            "@acme/widget",
+            "1.2.3-Beta.1",
+            "tarball",
+            "widget-1.2.3-Beta.1.tgz",
+        ),
+        (
+            FeedFormat::PyPi,
+            "Acme_Widget",
+            "acme-widget",
+            "1!2.0rc1",
+            "sdist",
+            "acme_widget-1!2.0rc1.tar.gz",
+        ),
+    ] {
+        let name = FeedName::parse(format.as_str()).unwrap();
+        let feed = store
+            .create_feed_with_format(&name, format, "admin")
+            .await
+            .unwrap();
+        assert_eq!(store.feed(name.as_str()).await.unwrap().unwrap(), feed);
+        // Synthetic adapter output. No npm or Python package is parsed here.
+        let new = NewVersion {
+            package_key: key.into(),
+            version_key: ver.into(),
+            file_kind: kind.into(),
+            filename: filename.into(),
+            is_prerelease: true,
+            ..version(id, ver)
+        };
+        store
+            .publish(&feed, &new, stage(&store, b"fixture").await, None)
+            .await
+            .unwrap();
+        let stored = store.version(&feed, key, ver).await.unwrap().unwrap();
+        assert_eq!(stored.package_id, id);
+        assert_eq!(stored.version_key, ver);
+        assert_eq!(store.feed_usage(&feed).await.unwrap().versions, 1);
+    }
+    let feeds = store.feeds().await.unwrap();
+    assert_eq!(feeds.len(), 2);
+    assert!(
+        store
+            .version(&feeds[1], "@acme/widget", "1.2.3-Beta.1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .version(&feeds[0], "acme-widget", "1!2.0rc1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failed_tag_reference_rolls_back_the_whole_publication() {
+    use onepack_storage::PublicationTags;
+    let (store, _dir) = store().await;
+    let feed = store
+        .create_feed_with_format(
+            &FeedName::parse("js").unwrap(),
+            onepack_core::FeedFormat::Npm,
+            "test",
+        )
+        .await
+        .unwrap();
+    let v = version("a", "1.0.0");
+    let tags = PublicationTags {
+        targets: [
+            ("latest".into(), "1.0.0".into()),
+            ("next".into(), "2.0.0".into()),
+        ]
+        .into(),
+        initial: None,
+    };
+    assert!(
+        store
+            .publish_with_tags(&feed, &v, stage(&store, b"bytes").await, None, &tags)
+            .await
+            .is_err()
+    );
+    let (versions, tags) = store.versions_and_tags(&feed, "a").await.unwrap();
+    assert!(versions.is_empty() && tags.is_empty());
+    assert_eq!(store.feed_usage(&feed).await.unwrap().storage_bytes, 0);
 }

@@ -3,7 +3,11 @@
 mod admin;
 pub mod blobs;
 mod catalog;
+mod files;
+pub use files::VersionFile;
 mod identity;
+mod tags;
+pub use tags::PublicationTags;
 pub mod ops;
 pub mod tokens;
 
@@ -12,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use onepack_core::{
-    Feed, FeedName, FeedQuota, FeedUsage, NewVersion, PublishError, PublishedVersion, QuotaKind,
+    Feed, FeedFormat, FeedName, FeedQuota, FeedUsage, NewVersion, PublishError, PublishedVersion,
+    QuotaKind,
 };
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -28,6 +33,19 @@ pub use ops::{
     BackupManifest, BlobProblem, CheckReport, Maintenance, OpsError, RestoreReport, backup, check,
     restore, verify_backup,
 };
+
+/// The adapter chooses the immutable identity before any quota or conflict check.
+#[derive(Clone, Copy)]
+enum Publication<'a> {
+    Version(&'a PublicationTags<'a>),
+    File,
+}
+
+enum Insert {
+    Added,
+    Quota(QuotaKind),
+    Existing(bool),
+}
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -275,12 +293,27 @@ impl Store {
     }
 
     pub async fn create_feed(&self, name: &FeedName, actor: &str) -> Result<Feed, StoreError> {
+        self.create_feed_with_format(name, FeedFormat::NuGet, actor)
+            .await
+    }
+
+    pub async fn create_feed_with_format(
+        &self,
+        name: &FeedName,
+        format: FeedFormat,
+        actor: &str,
+    ) -> Result<Feed, StoreError> {
         let mut tx = self.writer.begin().await?;
         let id: i64 =
             sqlx::query_scalar("INSERT INTO feed (name, format) VALUES (?, 'nuget') RETURNING id")
                 .bind(name.as_str())
                 .fetch_one(&mut *tx)
                 .await?;
+        sqlx::query("INSERT INTO feed_format (feed_id, format) VALUES (?, ?)")
+            .bind(id)
+            .bind(format.as_str())
+            .execute(&mut *tx)
+            .await?;
         identity::audit(
             &mut tx,
             "feed.create",
@@ -288,46 +321,36 @@ impl Store {
             Some(id),
             Some(name.as_str()),
             "success",
-            None,
+            Some(serde_json::json!({"format":format.as_str()}).to_string()),
         )
         .await?;
         tx.commit().await?;
         Ok(Feed {
             id,
             name: name.clone(),
+            format,
         })
     }
 
     pub async fn feed(&self, name: &str) -> Result<Option<Feed>, StoreError> {
-        let row = sqlx::query("SELECT id, name FROM feed WHERE name = ?")
-            .bind(name)
-            .fetch_optional(&self.reader)
-            .await?;
-        Ok(row.and_then(|r| {
-            FeedName::parse(r.get::<&str, _>("name"))
-                .ok()
-                .map(|name| Feed {
-                    id: r.get("id"),
-                    name,
-                })
-        }))
+        let row = sqlx::query(
+            "SELECT f.id, f.name, ff.format FROM feed f
+             LEFT JOIN feed_format ff ON ff.feed_id = f.id WHERE f.name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.reader)
+        .await?;
+        row.as_ref().map(feed_row).transpose()
     }
 
     pub async fn feeds(&self) -> Result<Vec<Feed>, StoreError> {
-        let rows = sqlx::query("SELECT id, name FROM feed ORDER BY name")
-            .fetch_all(&self.reader)
-            .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| {
-                FeedName::parse(r.get::<&str, _>("name"))
-                    .ok()
-                    .map(|name| Feed {
-                        id: r.get("id"),
-                        name,
-                    })
-            })
-            .collect())
+        let rows = sqlx::query(
+            "SELECT f.id, f.name, ff.format FROM feed f
+             LEFT JOIN feed_format ff ON ff.feed_id = f.id ORDER BY f.name",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        rows.iter().map(feed_row).collect()
     }
 
     /// Publishes a version following ADR-006: the blob becomes durable before committing the
@@ -339,21 +362,73 @@ impl Store {
         staged: StagedBlob,
         actor: Option<&str>,
     ) -> Result<(), PublishError> {
-        // Cheap prior check; the guarantee is provided by the UNIQUE constraint.
+        self.publish_with_tags(feed, version, staged, actor, &PublicationTags::default())
+            .await
+    }
+
+    pub async fn publish_with_tags(
+        &self,
+        feed: &Feed,
+        version: &NewVersion,
+        staged: StagedBlob,
+        actor: Option<&str>,
+        tags: &PublicationTags<'_>,
+    ) -> Result<(), PublishError> {
+        self.publish_inner(feed, version, staged, actor, Publication::Version(tags))
+            .await
+    }
+
+    /// File-scoped immutability. The first file remains the primary artifact.
+    pub async fn publish_file(
+        &self,
+        feed: &Feed,
+        version: &NewVersion,
+        staged: StagedBlob,
+        actor: &str,
+    ) -> Result<(), PublishError> {
+        self.publish_inner(feed, version, staged, Some(actor), Publication::File)
+            .await
+    }
+
+    async fn publish_inner(
+        &self,
+        feed: &Feed,
+        version: &NewVersion,
+        staged: StagedBlob,
+        actor: Option<&str>,
+        publication: Publication<'_>,
+    ) -> Result<(), PublishError> {
+        // Cheap preflight. A serialized writer rechecks both uniqueness and quotas.
+        // Read usage first so a concurrent first file cannot be counted as an
+        // additional version if it commits between the two preflight reads.
+        let usage = self.feed_usage(feed).await.map_err(db_err)?;
+        let mut quota = self.feed_quota(feed).await.map_err(db_err)?;
         if let Some(existing) = self
             .version(feed, &version.package_key, &version.version_key)
             .await
             .map_err(db_err)?
         {
-            let identical = existing.blob_sha256 == staged.sha256();
-            self.audit_conflict(feed, version, identical, actor).await;
-            return Err(PublishError::Conflict { identical });
+            if matches!(publication, Publication::Version(_)) {
+                let identical = existing.blob_sha256 == staged.sha256();
+                self.audit_conflict(feed, version, identical, actor).await;
+                return Err(PublishError::Conflict { identical });
+            }
+            if let Some(file) = self
+                .version_file(
+                    feed,
+                    &version.package_key,
+                    &version.version_key,
+                    &version.filename,
+                )
+                .await
+                .map_err(db_err)?
+            {
+                return Err(PublishError::Conflict {
+                    identical: file.sha256 == staged.sha256(),
+                });
+            }
+            quota.max_versions = None;
         }
-
-        // Prior quota check so as not to persist the blob in vain; the guarantee is provided by
-        // the check inside the transaction.
-        let quota = self.feed_quota(feed).await.map_err(db_err)?;
-        let usage = self.feed_usage(feed).await.map_err(db_err)?;
         if let Some(kind) = quota.exceeded_by(usage, staged.size()) {
             self.audit_quota(feed, version, kind, actor).await;
             return Err(PublishError::QuotaExceeded(kind));
@@ -369,18 +444,20 @@ impl Store {
         }
 
         match self
-            .insert_version(feed, version, &sha256, size, actor)
+            .insert_version(feed, version, &sha256, size, actor, publication)
             .await
         {
-            Ok(None) => Ok(()),
+            Ok(Insert::Added) => Ok(()),
+            Ok(Insert::Existing(identical)) => Err(PublishError::Conflict { identical }),
             // The blob becomes orphaned and cleanup picks it up (ADR-006).
-            Ok(Some(kind)) => {
+            Ok(Insert::Quota(kind)) => {
                 self.audit_quota(feed, version, kind, actor).await;
                 Err(PublishError::QuotaExceeded(kind))
             }
             Err(e)
-                if e.as_database_error()
-                    .is_some_and(|d| d.is_unique_violation()) =>
+                if matches!(publication, Publication::Version(_))
+                    && e.as_database_error()
+                        .is_some_and(|d| d.is_unique_violation()) =>
             {
                 // Race with another publication of the same identity: the other one won.
                 let existing = self
@@ -402,16 +479,43 @@ impl Store {
         sha256: &str,
         size: i64,
         actor: Option<&str>,
-    ) -> Result<Option<QuotaKind>, sqlx::Error> {
+        publication: Publication<'_>,
+    ) -> Result<Insert, sqlx::Error> {
         let mut tx = self.writer.begin().await?;
         // Inside the single writer's transaction: two concurrent publications cannot
         // exceed the quota together.
-        let quota = quota_row(
+        let mut quota = quota_row(
             &sqlx::query("SELECT max_storage_bytes, max_versions FROM feed WHERE id = ?")
                 .bind(feed.id)
                 .fetch_one(&mut *tx)
                 .await?,
         );
+        let existing_id = if matches!(publication, Publication::File) {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM package_version
+                 WHERE feed_id=? AND normalized_package_id=? AND normalized_version=?",
+            )
+            .bind(feed.id)
+            .bind(&v.package_key)
+            .bind(&v.version_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        if let Some(id) = existing_id {
+            let hash: Option<String> = sqlx::query_scalar(
+                "SELECT sha256 FROM version_file WHERE version_id=? AND filename=?",
+            )
+            .bind(id)
+            .bind(&v.filename)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(hash) = hash {
+                return Ok(Insert::Existing(hash == sha256));
+            }
+            quota.max_versions = None;
+        }
         let usage = usage_row(
             &sqlx::query(USAGE_SQL)
                 .bind(feed.id)
@@ -419,7 +523,7 @@ impl Store {
                 .await?,
         );
         if let Some(kind) = quota.exceeded_by(usage, size as u64) {
-            return Ok(Some(kind));
+            return Ok(Insert::Quota(kind));
         }
         sqlx::query(
             "INSERT INTO blob (sha256, size) VALUES (?, ?) ON CONFLICT (sha256) DO NOTHING",
@@ -428,46 +532,81 @@ impl Store {
         .bind(size)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO package (feed_id, normalized_package_id, package_id) VALUES (?, ?, ?)
+        let version_id = if let Some(id) = existing_id {
+            id
+        } else {
+            sqlx::query(
+                "INSERT INTO package (feed_id, normalized_package_id, package_id) VALUES (?, ?, ?)
              ON CONFLICT (feed_id, normalized_package_id) DO NOTHING",
-        )
-        .bind(feed.id)
-        .bind(&v.package_key)
-        .bind(&v.package_id)
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(feed.id)
+            .bind(&v.package_key)
+            .bind(&v.package_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO package_version (feed_id, normalized_package_id, normalized_version, package_id,
+                     version, full_version, is_prerelease, is_semver2, blob_sha256, metadata, search_text)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            )
+            .bind(feed.id)
+            .bind(&v.package_key)
+            .bind(&v.version_key)
+            .bind(&v.package_id)
+            .bind(&v.version)
+            .bind(&v.full_version)
+            .bind(v.is_prerelease)
+            .bind(v.is_semver2)
+            .bind(sha256)
+            .bind(&v.metadata)
+            .bind(&v.search_text)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+        if matches!(publication, Publication::File) {
+            // The metadata of each distribution stays independent of the primary blob.
+            sqlx::query(
+                "UPDATE package_version
+                 SET metadata=json_set(CASE WHEN ? THEN '{}' ELSE metadata END, ?, json(?))
+                 WHERE id=?",
+            )
+            .bind(existing_id.is_none())
+            .bind(format!(r#"$."{}""#, v.filename))
+            .bind(&v.metadata)
+            .bind(version_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(
-            "INSERT INTO package_version (feed_id, normalized_package_id, normalized_version, package_id,
-                 version, full_version, is_prerelease, is_semver2, blob_sha256, metadata, search_text)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO version_file (version_id, filename, kind, sha256, size)
+             VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(feed.id)
-        .bind(&v.package_key)
-        .bind(&v.version_key)
-        .bind(&v.package_id)
-        .bind(&v.version)
-        .bind(&v.full_version)
-        .bind(v.is_prerelease)
-        .bind(v.is_semver2)
+        .bind(version_id)
+        .bind(&v.filename)
+        .bind(&v.file_kind)
         .bind(sha256)
-        .bind(&v.metadata)
-        .bind(&v.search_text)
+        .bind(size)
         .execute(&mut *tx)
         .await?;
+        if let Publication::Version(tags) = publication {
+            tags::publish(&mut tx, feed, &v.package_key, &v.version_key, tags).await?;
+        }
         sqlx::query(
             "INSERT INTO audit_event (action, actor, feed_id, resource, outcome, detail)
              VALUES ('package.publish', ?, ?, ?, 'success', json_object('sha256', ?, 'size', ?))",
         )
         .bind(actor)
         .bind(feed.id)
-        .bind(v.resource())
+        .bind(match publication {
+            Publication::File => v.filename.clone(),
+            Publication::Version(_) => v.resource(),
+        })
         .bind(sha256)
         .bind(size)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(None)
+        Ok(Insert::Added)
     }
 
     async fn audit_quota(&self, feed: &Feed, v: &NewVersion, kind: QuotaKind, actor: Option<&str>) {
@@ -615,16 +754,43 @@ impl Store {
         feed: &Feed,
         package_key: &str,
     ) -> Result<Vec<PublishedVersion>, StoreError> {
+        Self::read_versions(&mut *self.reader.acquire().await?, feed, package_key).await
+    }
+
+    /// A packument must never mix a new tag with a previous version list.
+    pub async fn versions_and_tags(
+        &self,
+        feed: &Feed,
+        key: &str,
+    ) -> Result<
+        (
+            Vec<PublishedVersion>,
+            std::collections::BTreeMap<String, String>,
+        ),
+        StoreError,
+    > {
+        let mut tx = self.reader.begin().await?;
+        let versions = Self::read_versions(&mut tx, feed, key).await?;
+        let tags = Self::read_tags(&mut tx, feed, key).await?;
+        tx.commit().await?;
+        Ok((versions, tags))
+    }
+
+    async fn read_versions(
+        conn: &mut sqlx::SqliteConnection,
+        feed: &Feed,
+        package_key: &str,
+    ) -> Result<Vec<PublishedVersion>, StoreError> {
         let rows = sqlx::query(
             "SELECT v.package_id, v.normalized_package_id, v.version, v.normalized_version, v.full_version,
                     v.is_prerelease, v.is_semver2, v.blob_sha256, b.size, v.listed, v.availability,
                     v.published_at, v.metadata, v.search_text
              FROM package_version v JOIN blob b ON b.sha256 = v.blob_sha256
-             WHERE v.feed_id = ? AND v.normalized_package_id = ?",
+             WHERE v.feed_id = ? AND v.normalized_package_id = ? ORDER BY v.id",
         )
         .bind(feed.id)
         .bind(package_key)
-        .fetch_all(&self.reader)
+        .fetch_all(conn)
         .await?;
         Ok(rows.iter().map(to_published).collect())
     }
@@ -638,7 +804,8 @@ impl Store {
         };
         for sha256 in self.blobs.list_older_than(grace).await? {
             let referenced: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM package_version WHERE blob_sha256 = ?)",
+                "SELECT EXISTS (SELECT 1 FROM package_version WHERE blob_sha256 = ?1)
+                     OR EXISTS (SELECT 1 FROM version_file WHERE sha256 = ?1)",
             )
             .bind(&sha256)
             .fetch_one(&self.writer)
@@ -674,8 +841,23 @@ impl Store {
     }
 }
 
-const USAGE_SQL: &str = "SELECT count(*) AS versions, coalesce(sum(b.size), 0) AS storage_bytes
-     FROM package_version v JOIN blob b ON b.sha256 = v.blob_sha256 WHERE v.feed_id = ?";
+const USAGE_SQL: &str =
+    "SELECT count(DISTINCT v.id) AS versions, coalesce(sum(f.size), 0) AS storage_bytes
+     FROM package_version v JOIN version_file f ON f.version_id = v.id WHERE v.feed_id = ?";
+
+fn feed_row(row: &sqlx::sqlite::SqliteRow) -> Result<Feed, StoreError> {
+    let format = row
+        .try_get::<Option<&str>, _>("format")?
+        .unwrap_or("nuget")
+        .parse()
+        .map_err(|e: &str| sqlx::Error::Protocol(e.into()))?;
+    Ok(Feed {
+        id: row.try_get("id")?,
+        name: FeedName::parse(row.try_get("name")?)
+            .map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        format,
+    })
+}
 
 fn usage_row(r: &sqlx::sqlite::SqliteRow) -> FeedUsage {
     FeedUsage {

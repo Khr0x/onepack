@@ -342,13 +342,6 @@ async fn revoked_and_expired_tokens_stop_working_immediately() {
         StatusCode::OK
     );
 
-    let id = &env.reader[4..20];
-    assert!(env.store.revoke_token(id, "test").await.unwrap());
-    assert_eq!(
-        env.get(index, Auth::Basic(&env.reader)).await.0,
-        StatusCode::UNAUTHORIZED
-    );
-
     let p = env.store.principal("reader").await.unwrap().unwrap();
     let expired = env
         .store
@@ -356,10 +349,25 @@ async fn revoked_and_expired_tokens_stop_working_immediately() {
         .await
         .unwrap()
         .token;
-    assert_eq!(
-        env.get(index, Auth::Basic(&expired)).await.0,
-        StatusCode::UNAUTHORIZED
+    assert!(
+        env.store
+            .revoke_token(&env.reader[4..20], "test")
+            .await
+            .unwrap()
     );
+    for token in [&env.reader, &expired] {
+        for (path, auth) in [
+            (index, Auth::Basic(token)),
+            ("/npm/internal/widgets", Auth::Bearer(token)),
+            ("/pypi/internal/simple/", Auth::Basic(token)),
+        ] {
+            assert_eq!(
+                env.get(path, auth).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -655,4 +663,30 @@ async fn search_never_returns_packages_from_other_feeds() {
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn reserved_protocols_require_their_own_credentials_and_hide_feeds() {
+    let env = env().await;
+    for (protocol, valid, wrong) in [
+        ("npm", Auth::Bearer(&env.admin), Auth::Basic(&env.admin)),
+        ("pypi", Auth::Basic(&env.admin), Auth::Bearer(&env.admin)),
+    ] {
+        let uri = format!("/{protocol}/internal/anything");
+        for auth in [Auth::None, wrong, Auth::ApiKey(&env.admin)] {
+            assert_eq!(env.get(&uri, auth).await.0, StatusCode::UNAUTHORIZED);
+        }
+        let hidden = env.get(&uri, valid).await;
+        assert_eq!(hidden.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            hidden,
+            env.get(&format!("/{protocol}/missing/anything"), valid)
+                .await
+        );
+        assert!(
+            String::from_utf8(hidden.1)
+                .unwrap()
+                .contains("FEED_NOT_FOUND")
+        );
+    }
 }

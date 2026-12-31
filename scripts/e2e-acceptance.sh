@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MVP acceptance test (Phase 8): the roadmap's "decisive test", end to end and in order:
+# End-to-end acceptance test for a private NuGet registry.
 #
 #   A team installs the server, configures its project, publishes a library and restores it
 #   from CI; then revokes a credential and recovers the service from a backup, without opening

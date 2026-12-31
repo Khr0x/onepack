@@ -1,7 +1,7 @@
 # Administrative API `/api/v1`
 
-> Phase 6 ([ADR-011](../roadmap/adr-mvp.md#adr-011), [ADR-015](../roadmap/adr-mvp.md#adr-015)).
-> Last updated: 2026-10-07
+> Phase 6 ([ADR-011](adr/README.md#adr-011), [ADR-015](adr/README.md#adr-015)).
+> Last updated: 2026-12-31
 
 Authentication: `Authorization: Bearer <token>` (Bearer only; the NuGet routes use Basic or `X-NuGet-ApiKey`). The request and response types live in `crates/api-client` and are shared by the server and the CLI.
 
@@ -12,7 +12,7 @@ Authentication: `Authorization: Bearer <token>` (Bearer only; the NuGet routes u
 | `GET /capabilities` | Server version, API version and capabilities. | authenticated |
 | `GET /whoami` | Principal, token (id and expiry) and grants. | authenticated |
 | `GET /feeds` | Visible feeds, with usage and quotas. | authenticated |
-| `POST /feeds` `{"name"}` | Creates a feed. `409 FEED_EXISTS`. | admin |
+| `POST /feeds` `{"name":"js","format":"npm"}` | Creates a feed. The format defaults to `nuget`. Duplicate names return `409 FEED_EXISTS`. | admin |
 | `GET /feeds/{feed}` | Details. | read |
 | `PATCH /feeds/{feed}` `{"max_storage_bytes", "max_versions"}` | Replaces the quotas (missing or `null`: no limit). | admin |
 | `GET /principals` · `POST /principals` `{"name", "kind", "administrator"}` | | admin |
@@ -30,6 +30,71 @@ Authentication: `Authorization: Bearer <token>` (Bearer only; the NuGet routes u
 | `GET /audit?feed=&action=` | Newest first; `action` filters by prefix. | admin |
 
 A feed without read permission responds exactly like a nonexistent one (`404`). Denied attempts are audited.
+
+## Feed formats
+
+Each feed has a globally unique name and one immutable `format`. Create, list and
+detail responses include this field. Clients reading older responses should
+treat an absent field as `nuget`. An unknown format string returns
+`400 INVALID_FEED_FORMAT`. A PATCH containing `format` returns
+`409 FEED_FORMAT_IMMUTABLE` even for `null` or the current value. Quotas stay intact.
+
+Check `GET /api/v1/capabilities` before creating a feed. The `formats` capability
+enables administration of `nuget`, `npm` and `pypi` feeds, including quotas,
+grants and audit records. Older servers can silently ignore the field.
+The server advertises `formats.nuget`, `formats.npm` and `formats.pypi` for package operations.
+The administrative block and unblock endpoints accept all three formats. Encode
+a scoped npm ID as a single path segment, for example `%40acme%2Fwidgets`.
+Package listing and version details cover NuGet and Python. The version DTO
+reports the first file's SHA-256 and size. Use the Simple API for all files.
+Unlist and relist apply only to NuGet. Read npm metadata with [npm view](cli.md#private-npm-feeds).
+Authenticated requests
+for packages on an unsupported or mismatched protocol return `404 FEED_NOT_FOUND`.
+
+### Python package endpoints
+
+These endpoints are relative to the public server URL. Send HTTP Basic with
+the token as password. Bearer and NuGet API keys are rejected.
+
+| Method | Path | Result |
+|---|---|---|
+| POST | `/pypi/{feed}/` | Twine multipart upload. The path without the final slash is also accepted. |
+| GET | `/pypi/{feed}/simple/` | Normalized project names with available files. |
+| GET | `/pypi/{feed}/simple/{project}/` | Files with SHA-256 and per-file Requires-Python. |
+| GET, HEAD | `/pypi/{feed}/packages/{filename}` | Original bytes or headers. A blocked version returns 410. |
+
+The [Simple API](https://packaging.python.org/en/latest/specifications/simple-repository-api/)
+accepts both slash forms. Request `application/vnd.pypi.simple.v1+json` for
+JSON or `text/html` for HTML. The default is HTML. Names normalize under
+PEP 503. PEP 440 defines ordering, while `1.0` and `1.0.0` keep separate
+identities. A new filename adds a file to that version. Uploading the same
+filename and bytes returns 200. Changing the bytes returns 409
+`VERSION_FILE_CONFLICT`. Files in a blocked version disappear from the
+index even for exact pins. The admin API retains the version and its status.
+See [upload limits and errors](security.md#python-inspection-and-access).
+
+### Python configuration checks
+
+`onepack python init` requires `formats.pypi` and a visible feed with
+`format: pypi`. It requests `GET /pypi/{feed}/simple/` from the configured
+server with Basic authentication and the Simple API v1 JSON media type.
+It rejects redirects and unexpected response bodies. It never visits URLs
+from existing configuration files. `onepack doctor` runs the same index
+check using the current credential.
+
+Missing capability returns `CAPABILITY_MISSING` (exit 8) on initialization.
+A different feed type returns `FEED_FORMAT_MISMATCH` (exit 2). An invalid
+index, missing access or failed authentication stops initialization before
+any project files are written. See [diagnostics](cli.md#diagnostics).
+
+### npm configuration checks
+
+`onepack npm init` checks `formats.npm` before reading `GET /api/v1/feeds/{feed}`.
+The feed must be visible and have `format: npm`. The CLI compares `principal`
+from `GET /api/v1/whoami` with `username` from `GET /npm/{feed}/-/whoami`
+using the same Bearer credential and configured base URL. The npm identity
+endpoint by itself does not establish feed access. A missing capability,
+wrong format or identity mismatch stops configuration before a file is written.
 
 ## Pagination
 
@@ -55,4 +120,4 @@ Every response, including those on the NuGet routes, carries the `X-Request-Id` 
 ## Compatibility
 
 - New fields are added as optional and nobody rejects unknown fields: CLI N works with server N-1 and vice versa.
-- What a server can do is advertised by `GET /capabilities` (`feeds`, `feeds.quotas`, `principals`, `tokens`, `grants`, `packages`, `packages.listing`, `packages.availability`, `audit`). `api_version` changes only with incompatible changes.
+- `GET /capabilities` advertises `formats`, `formats.nuget`, `formats.npm`, `formats.pypi`, `feeds`, `feeds.quotas`, `principals`, `tokens`, `grants`, `packages`, `packages.listing`, `packages.availability` and `audit`. `api_version` changes only with incompatible changes.

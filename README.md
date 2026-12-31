@@ -21,7 +21,7 @@
 
 onepack brings package hosting, access control, and administration into a registry you run on your own infrastructure. Written in Rust, it pairs a standalone server (`onepackd`) with a command-line client (`onepack`) for local development and CI workflows.
 
-**Available today:** NuGet / .NET. **Planned:** npm / JavaScript and PyPI / Python. See the [roadmap](docs/roadmap.md).
+onepack hosts private packages for [NuGet](docs/compatibility.md), [npm](docs/cli.md#private-npm-feeds) and [Python](docs/cli.md#private-python-feeds).
 
 > **Development status:** `v0.1.0` has yet to be published. The project is experimental, and interfaces and behavior may change before 1.0.
 
@@ -237,11 +237,34 @@ After confirming access and storing the credential, remove the bootstrap file wi
 
 ## Package ecosystem support
 
-| Ecosystem | Availability |
-| --- | --- |
-| NuGet / .NET | Available. Publish, search, inspect metadata, download, restore, unlist, and relist. See the [client compatibility matrix](docs/compatibility.md). |
-| npm / JavaScript | Planned for [v2](docs/roadmap.md#v2--nuget-npm-and-pypi-in-one-registry). |
-| PyPI / Python | Planned for [v2](docs/roadmap.md#v2--nuget-npm-and-pypi-in-one-registry). |
+NuGet clients can publish, search, inspect metadata, download, restore, unlist and relist packages. See the [client compatibility matrix](docs/compatibility.md) for tested versions.
+
+npm clients can publish scoped and unscoped packages, inspect metadata, move
+dist-tags, install dependencies and run `npm ci` from a lockfile. With an npm
+feed named `js`, a Onepack context and a reader token in `ONEPACK_TOKEN`,
+preview and apply a project-scoped mapping from the project root.
+
+```sh
+onepack npm init --feed js --scope @acme --dry-run
+onepack npm init --feed js --scope @acme --yes
+onepack doctor --feed js --scope @acme
+```
+
+See [private npm feeds](docs/cli.md#private-npm-feeds) for publishing,
+unscoped dependencies, CI and token handling.
+
+For Python, create the pip and Twine settings for an existing PyPI feed.
+The commands below use the current context and a reader token. They leave
+global settings unchanged.
+
+```sh
+onepack python init --feed python --dry-run
+onepack python init --feed python --yes
+onepack doctor --feed python --config .onepack-python
+```
+
+Follow the [Python walkthrough](docs/cli.md#private-python-feeds) to publish
+wheels and install a private application with its dependency.
 
 ## Documentation
 
@@ -251,9 +274,8 @@ After confirming access and storing the credential, remove the bootstrap file wi
 | CLI | [Installation](docs/install-cli.md) · [Command reference and credentials](docs/cli.md) |
 | Architecture | [Components, data flow, and deployment](docs/architecture.md) · [ADRs](docs/adr/README.md) |
 | API | [Administration API reference](docs/api.md) |
-| Compatibility | [NuGet resources and verified clients](docs/compatibility.md) |
+| Compatibility | [Protocol resources and client tests](docs/compatibility.md) |
 | Versioning | [SemVer, compatibility, and support](docs/versioning.md) |
-| Roadmap | [v1, v2, and scope](docs/roadmap.md) |
 | Deployment | [Server, systemd, containers, and TLS](docs/runbooks/install.md) |
 | Security | [Package inspection, quotas, rate limits, and version blocking](docs/security.md) |
 | Operations | [Health checks, metrics, and logging](docs/operations.md) |

@@ -4,8 +4,10 @@ use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use onepack_api_client::Capabilities;
 use onepack_api_client::client::{Client, ClientConfig};
+use onepack_api_client::{Capabilities, Feed};
+use onepack_core::FeedName;
+use url::{Host, Url};
 
 use crate::config::{Config, Context};
 use crate::credentials::{self, Credential};
@@ -105,6 +107,24 @@ impl App {
         self.client_with_timeout(DEFAULT_TIMEOUT)
     }
 
+    /// Verify adapter availability and access before a native client is configured.
+    pub fn registry_client(&self, feed: &str, format: &str, capability: &str) -> CliResult<Client> {
+        let client = self.client()?;
+        self.require(&client, capability)?;
+        let details: Feed = client.get(&format!("/feeds/{}", seg(feed)))?;
+        if details.format != format {
+            return Err(CliError::new(
+                exit::USAGE,
+                "FEED_FORMAT_MISMATCH",
+                format!("this command requires a feed with format {format}"),
+            )
+            .with_action(format!(
+                "use `onepack feed list` to select a feed with format {format}"
+            )));
+        }
+        Ok(client)
+    }
+
     /// Fails with a clear error if the server does not offer the capability (N/N-1, ADR-015).
     pub fn require(&self, client: &Client, capability: &str) -> CliResult<()> {
         let caps = match self.capabilities.get() {
@@ -133,4 +153,33 @@ impl App {
 /// Escapes a path segment.
 pub fn seg(value: &str) -> String {
     onepack_api_client::client::encode_query(value)
+}
+
+/// Registry URLs enter native configuration files. Reject ambiguous syntax and
+/// insecure destinations before resolving credentials or making a request.
+pub fn registry_base(base: &str, feed: &str, error_code: &str) -> CliResult<Url> {
+    FeedName::parse(feed).map_err(|_| CliError::usage("invalid feed name"))?;
+    let invalid = || {
+        CliError::new(
+            exit::USAGE,
+            error_code,
+            "use an HTTPS registry base URL without credentials, query or fragment (HTTP is allowed on loopback)",
+        )
+    };
+    let url = Url::parse(base).map_err(|_| invalid())?;
+    let local = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !(url.scheme() == "https" || url.scheme() == "http" && local)
+        || url.host().is_none()
+        || base.contains(['@', '?', '#', '\\', '$', ';', '%', '='])
+        || base.chars().any(|c| c.is_whitespace() || c.is_control())
+        || base.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return Err(invalid());
+    }
+    Ok(url)
 }

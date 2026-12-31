@@ -17,6 +17,11 @@ pub const INLINE_LIMIT: usize = 128;
 pub const MAX_TAKE: usize = 1000;
 pub const DEFAULT_TAKE: usize = 20;
 
+/// Flat container name from the normalized package and version keys.
+pub fn package_filename(package_key: &str, version_key: &str) -> String {
+    format!("{package_key}.{version_key}.nupkg")
+}
+
 /// Feed base URLs, without trailing slash.
 pub struct FeedUrls {
     pub registration: String,
@@ -51,10 +56,11 @@ impl FeedUrls {
 
     fn package_content(&self, v: &PublishedVersion) -> String {
         format!(
-            "{}/{id}/{ver}/{id}.{ver}.nupkg",
+            "{}/{}/{}/{}",
             self.flat,
-            id = v.package_key,
-            ver = v.version_key
+            v.package_key,
+            v.version_key,
+            package_filename(&v.package_key, &v.version_key)
         )
     }
 }

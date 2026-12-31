@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onepack_core::{
-    FeedName, FeedQuota, Principal, PrincipalKind, PrincipalName, PublishPattern, Role,
+    FeedFormat, FeedName, FeedQuota, Principal, PrincipalKind, PrincipalName, Role,
 };
 use onepack_nuget::{InspectionLimits, NuGetVersion, PackageId};
 use onepack_server::{Limits, RateLimit, app_with_ops, backfill_metadata, gc_loop};
@@ -123,9 +123,11 @@ struct DataDir {
 
 #[derive(Subcommand)]
 enum FeedCommand {
-    /// Creates a NuGet feed.
+    /// Creates a feed with an immutable format.
     Create {
         name: String,
+        #[arg(long, default_value = "nuget")]
+        format: FeedFormat,
         #[command(flatten)]
         data: DataDir,
     },
@@ -632,17 +634,19 @@ fn restrict_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
 
 async fn feed(cmd: FeedCommand) -> CliResult {
     match cmd {
-        FeedCommand::Create { name, data } => {
+        FeedCommand::Create { name, format, data } => {
             let name = FeedName::parse(&name)?;
             let store = Store::open(&data.data_dir).await?;
-            let feed = store.create_feed(&name, &local_actor()).await?;
+            let feed = store
+                .create_feed_with_format(&name, format, &local_actor())
+                .await?;
             store.close().await;
-            println!("feed created: {}", feed.name);
+            println!("feed created: {} ({})", feed.name, feed.format.as_str());
         }
         FeedCommand::List { data } => {
             let store = Store::open(&data.data_dir).await?;
             for feed in store.feeds().await? {
-                println!("{}", feed.name);
+                println!("{}\t{}", feed.name, feed.format.as_str());
             }
             store.close().await;
         }
@@ -654,6 +658,7 @@ async fn feed(cmd: FeedCommand) -> CliResult {
             store.close().await;
             let limit = |v: Option<u64>| v.map_or("no limit".to_owned(), |v| v.to_string());
             println!("feed:            {}", feed.name);
+            println!("format:          {}", feed.format.as_str());
             println!(
                 "versions:        {} (quota: {})",
                 usage.versions,
@@ -694,10 +699,13 @@ async fn package(cmd: PackageCommand) -> CliResult {
     if reason.is_empty() {
         return Err("the reason cannot be empty".into());
     }
-    let id = PackageId::parse(&args.id)?.identity();
-    let version = NuGetVersion::parse(&args.version)?.identity();
     let store = Store::open(&args.data.data_dir).await?;
     let feed = require_feed(&store, &args.feed).await?;
+    if feed.format != FeedFormat::NuGet {
+        return Err("this command requires a NuGet feed".into());
+    }
+    let id = PackageId::parse(&args.id)?.identity();
+    let version = NuGetVersion::parse(&args.version)?.identity();
     let change = store
         .set_blocked(&feed, &id, &version, blocked, reason, &local_actor())
         .await?;
@@ -866,13 +874,13 @@ async fn grant(cmd: GrantCommand) -> CliResult {
                 RoleArg::Publisher => Role::Publisher,
                 RoleArg::Maintainer => Role::Maintainer,
             };
-            let patterns = publish_patterns
-                .iter()
-                .map(|p| PublishPattern::parse(p))
-                .collect::<Result<Vec<_>, _>>()?;
             let store = Store::open(&data.data_dir).await?;
             let p = require_principal(&store, &principal).await?;
             let f = require_feed(&store, &feed).await?;
+            let patterns = publish_patterns
+                .iter()
+                .map(|pattern| onepack_server::formats::publish_pattern(f.format, pattern))
+                .collect::<Result<Vec<_>, _>>()?;
             store
                 .set_grant(&p, &f, role, &patterns, &local_actor())
                 .await?;

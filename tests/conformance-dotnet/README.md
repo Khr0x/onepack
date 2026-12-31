@@ -1,6 +1,6 @@
 # Conformance tests with .NET clients
 
-Test reference per [ADR-019](../../roadmap/adr-mvp.md#adr-019): packages are created with official
+Test reference per [ADR-019](../../docs/adr/README.md#adr-019): packages are created with official
 tools (`dotnet pack`) and real clients (`dotnet`, `nuget.exe`) are used to validate the server.
 .NET is **not** a runtime dependency of `onepackd`.
 

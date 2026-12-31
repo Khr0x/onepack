@@ -245,6 +245,7 @@ fn feed_text(f: &api::Feed) -> String {
     let limit = |v: Option<u64>, fmt: fn(u64) -> String| v.map_or("no limit".to_owned(), fmt);
     [
         format!("feed:            {}", f.name),
+        format!("format:          {}", f.format),
         format!("created:         {}", f.created_at),
         format!(
             "versions:        {} (quota: {})",
@@ -264,20 +265,26 @@ pub fn feed(app: &App, cmd: FeedCommand) -> CliResult<i32> {
     let client = app.client()?;
     app.require(&client, capability::FEEDS)?;
     match cmd {
-        FeedCommand::Create { name } => {
-            let f: api::Feed = client.post("/feeds", &CreateFeed { name })?;
-            app.out.data(&f, || format!("feed created: {}", f.name));
+        FeedCommand::Create { name, format } => {
+            // An older server silently ignores unknown fields and would create a NuGet feed.
+            if format != "nuget" {
+                app.require(&client, capability::FORMATS)?;
+            }
+            let f: api::Feed = client.post("/feeds", &CreateFeed { name, format })?;
+            app.out
+                .data(&f, || format!("feed created: {} ({})", f.name, f.format));
         }
         FeedCommand::List => {
             let feeds: Vec<api::Feed> = client.list_all("/feeds")?;
             app.out.data(&feeds, || {
                 table(
-                    &["FEED", "VERSIONS", "SIZE"],
+                    &["FEED", "FORMAT", "VERSIONS", "SIZE"],
                     feeds
                         .iter()
                         .map(|f| {
                             vec![
                                 f.name.clone(),
+                                f.format.clone(),
                                 f.versions.to_string(),
                                 bytes(f.storage_bytes),
                             ]
@@ -625,6 +632,7 @@ pub fn package(app: &App, cmd: PackageCommand) -> CliResult<i32> {
             skip_existing_identical,
         } => {
             let client = app.client_with_timeout(PUSH_TIMEOUT)?;
+            crate::nuget::check_push_feed(&client, &feed)?;
             let mut results = Vec::new();
             for file in &files {
                 let bytes = std::fs::read(file)

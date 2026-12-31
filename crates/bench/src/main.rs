@@ -2,8 +2,9 @@
 //! request, in turn, the service index, flat container, registration, and search for a fixed
 //! time. It prints latencies (p50/p95/p99) and throughput as JSON.
 //!
-//! Usage: `onepack-bench <url> <feed> <token> <package> [concurrency] [seconds]`
+//! Supply ONEPACK_TOKEN in the environment. Pass --mixed to include npm and PyPI.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,33 +18,57 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 5 {
-        eprintln!("usage: onepack-bench <url> <feed> <token> <package> [concurrency] [seconds]");
+    if args.len() < 4 {
+        eprintln!("usage: onepack-bench <url> <feed> <package> [concurrency] [seconds] [--mixed]");
         std::process::exit(2);
     }
-    let (url, feed, token, package) = (&args[1], &args[2], &args[3], args[4].to_lowercase());
-    let concurrency: usize = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(16);
-    let seconds: u64 = args.get(6).and_then(|v| v.parse().ok()).unwrap_or(15);
-    let base = format!("{}/nuget/{feed}/v3", url.trim_end_matches('/'));
-    let paths = Arc::new(vec![
-        ("service-index", format!("{base}/index.json")),
-        ("flat", format!("{base}/flat/{package}/index.json")),
+    let (url, feed, package) = (
+        args[1].trim_end_matches('/'),
+        &args[2],
+        args[3].to_lowercase(),
+    );
+    let token = std::env::var("ONEPACK_TOKEN").expect("missing benchmark credential");
+    let basic = format!("Basic {}", STANDARD.encode(format!("__token__:{token}")));
+    let concurrency: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(16);
+    let seconds: u64 = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(15);
+    let base = format!("{url}/nuget/{feed}/v3");
+    let mut paths = vec![
+        ("service-index", format!("{base}/index.json"), basic.clone()),
+        (
+            "flat",
+            format!("{base}/flat/{package}/index.json"),
+            basic.clone(),
+        ),
         (
             "registration",
             format!("{base}/registration/{package}/index.json"),
+            basic.clone(),
         ),
-        ("search", format!("{base}/query?q=bench&take=20")),
-    ]);
+        (
+            "search",
+            format!("{base}/query?q=bench&take=20"),
+            basic.clone(),
+        ),
+    ];
+    if args.iter().any(|arg| arg == "--mixed") {
+        paths.push((
+            "npm",
+            format!("{url}/npm/js/bench-app"),
+            format!("Bearer {token}"),
+        ));
+        paths.push(("pypi", format!("{url}/pypi/py/simple/bench-app/"), basic));
+    }
+    let paths = Arc::new(paths);
 
     // Warm-up: one request per resource, and a check that they respond.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    for (name, path) in paths.iter() {
+    for (name, path, auth) in paths.iter() {
         let status = agent
             .get(path)
-            .header("X-NuGet-ApiKey", token)
+            .header("Authorization", auth.as_str())
             .call()
             .map(|r| r.status().as_u16())
             .unwrap_or(0);
@@ -60,7 +85,6 @@ fn main() {
     let workers: Vec<_> = (0..concurrency)
         .map(|w| {
             let (paths, samples, errors) = (paths.clone(), samples.clone(), errors.clone());
-            let token = token.clone();
             std::thread::spawn(move || {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(30)))
@@ -73,7 +97,7 @@ fn main() {
                     let t = Instant::now();
                     let ok = agent
                         .get(&paths[which].1)
-                        .header("X-NuGet-ApiKey", &token)
+                        .header("Authorization", paths[which].2.as_str())
                         .call()
                         .and_then(|mut r| r.body_mut().read_to_vec().map(|_| r.status().as_u16()))
                         .is_ok_and(|s| s == 200);
@@ -109,7 +133,7 @@ fn main() {
         })
     };
     let mut by_resource = serde_json::Map::new();
-    for (i, (name, _)) in paths.iter().enumerate() {
+    for (i, (name, _, _)) in paths.iter().enumerate() {
         by_resource.insert((*name).to_owned(), summarize(Some(i)));
     }
     let report = serde_json::json!({

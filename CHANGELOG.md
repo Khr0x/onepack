@@ -12,7 +12,50 @@ Release notes for a tag are generated from the matching version section by
 
 ## [Unreleased]
 
+### Added
+
+- [Joint registry acceptance](docs/compatibility.md#joint-ci-acceptance) checks ten client combinations, mixed recovery and private dependency resolution on a shared release server. CI records CPU, memory and latency by commit.
+
+- A [mixed registry recovery drill](docs/runbooks/recovery-test.md#mixed-registry-drill)
+  verifies the upgrade from a NuGet-only backup, concurrent publication,
+  crash recovery, isolation and clean downloads after restoring on Linux.
+  The runbook now covers replaying access changes before reopening traffic.
+
+- `onepack python init` prepares a project directory with pip and Twine
+  settings without storing credentials. `onepack doctor` now checks the
+  private index, both files and conflicting source overrides. See the
+  [Python walkthrough](docs/cli.md#private-python-feeds).
+
+- Private Python feeds accept wheels and source distributions from Twine.
+  pip can resolve private dependencies through the HTML and JSON Simple API.
+  Each distribution has its own SHA-256 digest and immutable filename. This
+  adapter uses the existing schema 7. See [Python setup](docs/cli.md#private-python-feeds).
+
+- `onepack npm init` configures a project registry by scope or explicit default.
+  It previews additions, preserves existing settings and writes only a token
+  variable reference. `onepack doctor` now checks npm identity and project
+  configuration. See the [npm walkthrough](docs/cli.md#private-npm-feeds).
+
+- Private npm feeds support scoped and unscoped publication, package metadata,
+  dist-tags, tarball downloads, `npm install` and `npm ci`. Use a feed-scoped
+  Bearer token in [your npm configuration](docs/cli.md#private-npm-feeds).
+- Schema 7 stores tags alongside immutable versions. Back up the data directory
+  and run `onepackd migrate` before starting the new server. To roll back,
+  restore the pre-upgrade backup with the earlier server.
+
+### Changed
+
+- The API, `onepack` and `onepackd` can create and manage feeds with an
+  immutable `nuget`, `npm` or `pypi` format. NuGet remains the default. Use `onepack feed create NAME --format FORMAT`.
+- Schema 6 records each feed's format and each version's primary file. Existing
+  NuGet packages keep their URLs, permissions and content hashes. Back up the
+  data directory before running `onepackd migrate`. Older servers require a
+  pre-upgrade backup to roll back.
+
 ### Fixed
+
+- Restoring a live backup now releases its temporary maintenance lock on the
+  verified copy. Publishers can resume immediately after startup.
 
 - The quick start reads and removes the initial administrative credential with
   `onepackd initial-token`, which works inside the distroless image.
